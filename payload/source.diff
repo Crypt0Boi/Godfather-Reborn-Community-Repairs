@@ -1,0 +1,1387 @@
+--- a/ps3recomp/runtime/spu/spu_channels.c
++++ b/ps3recomp/runtime/spu/spu_channels.c
+@@ -3836,6 +3836,23 @@
+         }
+     }
+ 
++    /* RWAC loads its DSP modules high in local store. The generic high-LS
++     * fallback below returns before the ordinary plugin lookup. This also
++     * made a rejoin from the interpreter re-enter the interpreter immediately.
++     * Only execute an exact verified module/function match on the raw mixer. */
++    if (!fn && !ctx->policy_mode && ctx->image_id == 2 && ctx->pc >= SPU_JM2_KERNEL_BASE && (g_abx & 0x10)) {
++        extern spu_fn spu_plug_lookup(spu_context*, uint32_t);
++        spu_fn dsp = spu_plug_lookup(ctx, ctx->pc);
++        if (dsp) {
++            spu_check_stack_reset(ctx, dsp);
++#if defined(__clang__)
++            __attribute__((musttail)) return dsp(ctx);
++#else
++            dsp(ctx);
++            return;
++#endif
++        }
++    }
+     if (!fn && !ctx->policy_mode && ctx->pc >= SPU_JM2_KERNEL_BASE) {
+         static uint32_t seen[16]; static int n_seen = 0;
+         int known = 0;
+--- a/ps3recomp/libs/input/cellPad.c
++++ b/ps3recomp/libs/input/cellPad.c
+@@ -231,6 +231,7 @@
+ int (*volatile g_pad_drawn_fn)(void) = 0;
+ volatile unsigned long long g_pad_fa_cam_ms = 0;   /* v1049A gf_footcam.c: last tick of the game's free-aim camera update (0x60AE0) */   /* v1049H gf_combat.c: 1 = a weapon (gun or melee) is out, 0 = holstered / fists */
+ volatile int   g_gf_ffwd = 0;              /* cutscene skip drain active; read by title, video, and audio */
++volatile int gf_action_hold=0, gf_xbox_armed=0;
+ volatile int   g_gf_combat_btn = 0;        /* v1087C: port 0 combat buttons held (DIGITAL2 & 0x8F) */
+ volatile int   g_gf_cross_held = 0;        /* v1085W: port 0 Cross held this poll (sprint) */
+ volatile int   g_gf_classic_aim = 0;       /* v1119L gf_coop_mission.c: 1 = Monk's shooting lesson (s1) -> classic PS3 aiming: RMB = L1 lock-on, mouse = right stick, MMB / Z = R3 */
+@@ -2477,62 +2478,92 @@
+     /* XInput needs no explicit shutdown */
+ }
+ 
+-/* v1042G controller gestures (matches the rewritten prompts, gf_prompts.c). Gesture mode = L1 held, i.e. while
+- * grabbing (L1+R1) or locked on (L1):
+- *   flick the right stick up = forward, down = towards you, left / right; rotate it clockwise = twist (neck snap)
+- *   click R3 = up (lift while grabbing, rotate up while only locked on); click L3 = down and in; hold L3 + flick
+- *   left / right = down-left / down-right.
+- * While grabbing the right stick never turns the camera. While only locked on, slow stick movement still reaches
+- * the game (fine aim) and only fast flicks (centre -> edge within PAD_MOTION_FLICK_MS, default 150) are gestures.
+- * L3 / R3 are hidden from the game while L1 is held. PAD_MOTION_PAD=NONE disables, L1 (default) or R3 / SELECT
+- * picks another hold button. */
+-static void pad_motion_controller(void)
+-{
+-    PadHostState* hs = &s_host_state[0];
+-    static int mod = -1, flick_ms = 150;
+-    if (mod < 0) { const char* e = getenv("PAD_MOTION_PAD"); u16 b = CELL_PAD_CTRL_L1;
+-                   if (e && *e && _stricmp(e, "R3") && !kbm_btn(e, &b)) b = CELL_PAD_CTRL_L1;   /* old R3 default -> L1 */
+-                   mod = b; flick_ms = pad_envi("PAD_MOTION_FLICK_MS", 150); }
+-    static int armed = 1, l3_used = 0, rot_on = 0; static float rot_last = 0.0f, rot_acc = 0.0f;
+-    static unsigned long long t_center = 0, hide_until = 0; static u16 prevb = 0;
+-    if (!mod || !hs->connected) { prevb = 0; return; }
+-    const unsigned long long now = pad_now_ms();
+-    const u16 b = hs->buttons;
+-    const int dx = (int)hs->analog_rx - 128, dy = (int)hs->analog_ry - 128;
+-    const int ax = dx < 0 ? -dx : dx, ay = dy < 0 ? -dy : dy, m = ax > ay ? ax : ay;
+-    if (m < 40) { t_center = now; armed = 1; }
+-    if (!(b & (u16)mod)) { prevb = b; rot_on = 0; l3_used = 0; return; }
+-    const int grab = (b & CELL_PAD_CTRL_R1) != 0;
+-    const int l3 = (b & CELL_PAD_CTRL_L3) != 0;
+-    int hide = grab;
+-    if (m > 96 && armed) {
+-        const int fast = now - t_center <= (unsigned long long)flick_ms;
+-        if (grab || fast) {
+-            armed = 0; hide_until = now + 250;
+-            int g = ay >= ax ? (dy < 0 ? MOT_FORWARD : MOT_BACK) : (dx < 0 ? MOT_LEFT : MOT_RIGHT);
+-            if (l3 && (g == MOT_LEFT || g == MOT_RIGHT)) { g = g == MOT_LEFT ? MOT_KNEE_L : MOT_KNEE_R; l3_used = 1; }
+-            pad_motion_trigger(g);
+-        }
+-    }
+-    /* clockwise rotation (PS3 stick bytes: y grows downward, so clockwise = increasing atan2) */
+-    if (m > 80) {
+-        const float ang = atan2f((float)dy, (float)dx);
+-        if (rot_on) {
+-            float d = ang - rot_last;
+-            if (d > 3.14159265f) d -= 6.2831853f; else if (d < -3.14159265f) d += 6.2831853f;
+-            rot_acc += d;
+-            if (rot_acc > 4.4f) { pad_motion_trigger(MOT_TWIST); rot_acc = 0.0f; hide_until = now + 250; }
+-            if (rot_acc < -1.0f) rot_acc = -1.0f;
+-        } else { rot_on = 1; rot_acc = 0.0f; }
+-        rot_last = ang;
+-    } else rot_on = 0;
+-    if ((b & CELL_PAD_CTRL_R3) && !(prevb & CELL_PAD_CTRL_R3)) pad_motion_trigger(grab ? MOT_LIFT : MOT_TILT);
+-    if (l3 && !(prevb & CELL_PAD_CTRL_L3)) l3_used = 0;
+-    if (!l3 && (prevb & CELL_PAD_CTRL_L3) && !l3_used) pad_motion_trigger(MOT_DOWN);   /* plain L3 click */
+-    prevb = b;
+-    if (now < hide_until) hide = 1;
+-    hs->buttons &= (u16)~(CELL_PAD_CTRL_L3 | CELL_PAD_CTRL_R3);
+-    if (hide) hs->analog_rx = hs->analog_ry = 128;
++/* Local controller layout. D-pad events, never analog movement, initiate
++ * motion. A direction held through LB release must not leak to weapon selection.
++ * A single queued press allows a fast up/down combination without retriggering
++ * on each 4ms host poll. */
++typedef struct { u16 prev, consumed; int tap,pending,knee,chord; unsigned long long until; } XboxMotion;
++static u16 xbox_motion(XboxMotion* x,u16 b,int playing) {
++    const u16 dirs=CELL_PAD_CTRL_UP|CELL_PAD_CTRL_DOWN|CELL_PAD_CTRL_LEFT|CELL_PAD_CTRL_RIGHT;
++    const u16 rs=CELL_PAD_CTRL_R3, ls=CELL_PAD_CTRL_L3;
++    const u16 edge=b & ~x->prev;
++    const unsigned long long now=pad_now_ms();
++    x->consumed &= b;
++    x->prev=b;
++    /* Native two-stick strangle wins over both release gestures. Send the
++     * pair every poll. Swallow the trailing click when one thumb lifts. */
++    const u16 both=ls|rs;
++    if(x->chord && !(b&both)) x->chord=0;
++    if((b&both)==both && (playing || x->chord)) {
++        x->chord=1;
++        x->tap=x->knee=x->pending=0;
++        x->consumed|=both;
++        if(playing) {
++            x->consumed|=b&dirs;
++            if(edge&CELL_PAD_CTRL_UP) pad_motion_trigger(MOT_TWIST);
++        }
++        return (b & ~x->consumed) | both;
++    }
++    if (!playing || !(b&CELL_PAD_CTRL_L1) || (b&CELL_PAD_CTRL_L2) || x->chord) {
++        x->tap=x->knee=x->pending=0;
++        return b & ~x->consumed;
++    }
++    x->consumed |= b & (dirs|rs|ls);
++    if(edge&ls) x->knee=1;
++    if(edge&rs) x->tap=(b&CELL_PAD_CTRL_R1)?MOT_LIFT:MOT_TILT;
++    int k=0;
++    const u16 d=edge&dirs;
++    if (d) {
++        x->tap=x->knee=0;
++        if(d&CELL_PAD_CTRL_UP) k=(b&rs)?MOT_TWIST:MOT_FORWARD;
++        else if(d&CELL_PAD_CTRL_DOWN) k=(b&rs)?MOT_DOWN:MOT_BACK;
++        else if(d&CELL_PAD_CTRL_LEFT) k=(b&rs)?MOT_KNEE_L:MOT_LEFT;
++        else k=(b&rs)?MOT_KNEE_R:MOT_RIGHT;
++    } else if(!(b&ls) && x->knee) { x->knee=0; k=MOT_DOWN; }
++    else if(!(b&rs) && x->tap) { k=x->tap; x->tap=0; }
++    if(k) { x->pending=k; x->until=now+310; }
++    if(x->pending && now>x->until) x->pending=0;
++    const int cur=s_mot_kind;
++    if(x->pending && (!cur || now-s_mot_t0 >= (unsigned long long)pad_motion_duration(cur)+80)) {
++        pad_motion_trigger(x->pending); x->pending=0;
++    }
++    return b & ~x->consumed;
++}
++static int xbox_playing(u16 b) {
++    extern volatile int g_uiov_menu_open;
++    return (b&CELL_PAD_CTRL_L1) && !g_uiov_menu_open &&
++       !(g_pad_menu_fn && g_pad_menu_fn()) && !(g_pad_cutscene_fn && g_pad_cutscene_fn()) &&
++       !(g_pad_incar_fn && g_pad_incar_fn()) && (!g_pad_weapon_fn || g_pad_weapon_fn()>=0);
++}
++// Each physical shoulder keeps its initial binding until released. Drawing a gun
++// with the wheel held cannot turn that same held trigger into an aim / shot.
++typedef struct {u16 prev,swap;} Shoulders;
++static u16 xbox_shoulders(Shoulders* state,u16 b) {
++    extern volatile int g_uiov_menu_open;
++    const int gun=g_pad_weapon_fn && g_pad_weapon_fn()==1 &&
++        !g_uiov_menu_open && !(g_pad_menu_fn && g_pad_menu_fn()) &&
++        !(g_pad_cutscene_fn && g_pad_cutscene_fn()) && !(g_pad_incar_fn && g_pad_incar_fn());
++    gf_xbox_armed=gun;
++    const u16 mask=CELL_PAD_CTRL_L1|CELL_PAD_CTRL_R1|CELL_PAD_CTRL_L2|CELL_PAD_CTRL_R2;
++    state->swap=(state->swap & b) | (gun ? (b & mask & ~state->prev) : 0);
++    state->prev=b;
++    u16 v=state->swap;
++    return (b & ~v) | ((v & (CELL_PAD_CTRL_L1|CELL_PAD_CTRL_R1)) >> 2) |
++                      ((v & (CELL_PAD_CTRL_L2|CELL_PAD_CTRL_R2)) << 2);
++}
++static void pad_motion_controller(void) {
++    static XboxMotion x;
++    PadHostState* hs=&s_host_state[0];
++    static Shoulders shoulders;
++    if(!hs->connected) { memset(&x,0,sizeof x); memset(&shoulders,0,sizeof shoulders);
++        if(!getenv("GF_XBOX_BENCH")) gf_xbox_armed=0; return; }
++    hs->buttons=xbox_shoulders(&shoulders,hs->buttons);
++    if (gf_xbox_armed || shoulders.swap) {
++        hs->trigger_l2=(hs->buttons & CELL_PAD_CTRL_L2) ? 255 : 0;
++        hs->trigger_r2=(hs->buttons & CELL_PAD_CTRL_R2) ? 255 : 0;
++    }
++    pad_motion_init();
++    if(s_mot_on) hs->buttons=xbox_motion(&x,hs->buttons,xbox_playing(hs->buttons));
+ }
+ #endif /* PAD_BACKEND_XINPUT */
+ 
+@@ -3680,6 +3711,23 @@
+               data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((held_mask >> 8) & 0xFF); }
+       } }
+ 
++    // The built-in bench can exercise the same pad path in a controller-free session.
++#if PAD_BACKEND_XINPUT
++    if(port_no==0) {
++        static int bench=-1;
++        if(bench<0) bench=getenv("PAD_FILE") && getenv("GF_XBOX_BENCH");
++        if(bench) {
++            static XboxMotion x;
++            u16 b=data->button[CELL_PAD_BTN_OFFSET_DIGITAL1]|(data->button[CELL_PAD_BTN_OFFSET_DIGITAL2]<<8);
++            static Shoulders shoulders;
++            b=xbox_shoulders(&shoulders,b);
++            b=xbox_motion(&x,b,xbox_playing(b));
++            data->button[CELL_PAD_BTN_OFFSET_DIGITAL1]=b&255; data->button[CELL_PAD_BTN_OFFSET_DIGITAL2]=b>>8;
++            g_gf_combat_btn=(b>>8)&0x8f;
++        }
++        gf_action_hold=(data->button[CELL_PAD_BTN_OFFSET_DIGITAL2]&0x10)!=0;
++    }
++#endif
+     /* Analog sticks */
+     /* PAD_STICK="lx,ly,rx,ry" (0-255, 128 = centred): hold the analog sticks at
+      * fixed positions. Rubber Ducky drives its camera from the sticks and never
+--- a/ps3recomp/libs/audio/cellAudio.c
++++ b/ps3recomp/libs/audio/cellAudio.c
+@@ -502,6 +502,12 @@
+         static int s_mute = -1; if (s_mute < 0) { const char* e = getenv("AUDIO_MUTE"); s_mute = (e && *e == '1') ? 1 : 0; }
+         if (!g_gf_ffwd) memcpy(buf, stereo_samples, num_samples * 2 * sizeof(float));
+         { void (*om)(float*, unsigned) = g_audio_overlay_mix; if (om && !g_gf_ffwd) om((float*)buf, num_samples); }   /* v1106D */
++        // The dialogue and impact buses are added AFTER the main limiter.
++        if (!g_gf_ffwd) for (u32 i=0; i<num_samples*2; ++i) {
++            float *x=(float*)buf+i;
++            if (!(*x>=-128.f && *x<=128.f)) *x=0.f;
++            else if (fabsf(*x)>0.92f) *x=copysignf(0.92f+0.07f*tanhf((fabsf(*x)-0.92f)/0.07f),*x);
++        }
+         hr = s_wasapi_render->lpVtbl->ReleaseBuffer(s_wasapi_render, num_samples,
+                 (s_mute || g_gf_ffwd) ? AUDCLNT_BUFFERFLAGS_SILENT : 0);
+         if (FAILED(hr)) wasapi_note_hr(hr);
+@@ -723,7 +729,7 @@
+ static long audio_ack_wait_us(void)
+ {
+     static long w = -1;
+-    if (w < 0) { const char* e = getenv("AUDIO_ACK_WAIT_US"); w = e ? atol(e) : 4000; if (w < 0) w = 0; if (w > 20000) w = 20000; }
++    if (w < 0) { const char* e = getenv("AUDIO_ACK_WAIT_US"); w = e ? atol(e) : 4000; if (w < 0) w = 0; if (w == 15000) w = 30000; if (w > 40000) w = 40000; }
+     return w;
+ }
+ /* v1038A AUDIO_DOWNMIX: 0 = old 8ch->2ch sum (C .707, LFE .5, ch4/5 .5, ch6/7 .3), 1 = PS3 libaudio order
+@@ -1307,29 +1313,12 @@
+     s_fifo_w++;
+ }
+ 
+-/* ---------------------------------------------------------------------------
+- * v148 AUDIO_STRETCH (default 1; 0 = off): queue-driven WSOLA time stretch between the guest mix and the FIFO.
+- * play147: in heavy fights the guest SPU mixer (inst1 w3, on its own reserved core, busy ~90% of wall) delivers
+- * only 71-86% of real time for 5-15 s at a time (e.g. 937 output blocks, 260 of them holes = 677 real blocks in
+- * 5 s). No buffer can ride that out; every missing block became a 5 ms concealment = "messed up" sound. Now, when
+- * the host queue (FIFO + device) falls below AUDIO_STRETCH_LO_BLOCKS, the delivered audio is played slower
+- * (pitch kept) by up to AUDIO_STRETCH_MAX (default 1.5x): WSOLA with 16 ms segments, 5.3 ms raised-cosine
+- * overlaps and a +-5.3 ms waveform-similarity search. The queue then stays above zero and the hole path
+- * (mode-3 concealment) is only the last resort. With the queue healthy the ratio is exactly 1 and the output is
+- * bit-identical to the input (fixed lookahead of ST_HS+ST_OV = 1024 frames = 21 ms extra latency).
+- * Log: "[audio-stretch]" next to every [audio-rate] line.
+- * -----------------------------------------------------------------------*/
+-#define ST_HS   768                   /* synthesis hop = output frames per step */
+-#define ST_OV   256                   /* crossfade length */
+-#define ST_SEEK 256                   /* search radius */
+-#define ST_INCAP 8192                 /* input frames held (history + lookahead) */
+-static float     s_st_in[ST_INCAP * 2];
+-static long long s_st_base;           /* absolute input frame index of s_st_in[0] */
+-static int       s_st_len;            /* frames held */
+-static long long s_st_tail;           /* absolute input frame where the pending natural continuation starts */
++/* Stereo variable-rate reserve. A burst of effects can exhaust the audio
++ * lead even with native DSP. Use one monotonic source position so that
++ * transients never loop. Two frames of lookahead at 48 kHz. */
+ static float     s_st_out[CELL_AUDIO_BLOCK_SAMPLES * 2];
+ static int       s_st_outn;
+-static float     s_st_tmp[ST_HS * 2];
++
+ static unsigned long long s_st_steps, s_st_sx_steps, s_st_added;
+ static double    s_st_rsum;
+ static float     s_st_rmax;
+@@ -1344,7 +1333,7 @@
+     static float m = -1.0f;
+     if (m < 0.0f) { const char* e = getenv("AUDIO_STRETCH_MAX"); m = e ? (float)atof(e) : 1.5f;
+                     if (m < 1.0f) m = 1.0f;
+-                    if (m > 1.5f) m = 1.5f; }   /* 1.5 = ST_HS/(ST_HS-ST_SEEK): search geometry */
++                    if (m > 2.65f) m = 2.65f; }   
+     return m;
+ }
+ static void st_emit(const float* fr, int n)
+@@ -1360,92 +1349,86 @@
+  * lo/mn = queue levels (frames) where stretching starts / reaches AUDIO_STRETCH_MAX; allow = 0 forces ratio 1 */
+ static void audio_stretch_push(const float* blk, long q, long lo, long mn, int allow)
+ {
+-    const u32 NS = CELL_AUDIO_BLOCK_SAMPLES;
+-    if (s_st_len + (int)NS > ST_INCAP) {             /* cannot happen (steps keep it < 2k frames); stay safe */
+-        st_emit(&s_st_in[(s_st_tail - s_st_base) * 2], (int)(s_st_base + s_st_len - s_st_tail));
+-        s_st_base += s_st_len; s_st_len = 0; s_st_tail = s_st_base;
+-    }
+-    memcpy(&s_st_in[s_st_len * 2], blk, NS * 2 * sizeof(float));
+-    s_st_len += (int)NS;
+-    const float rmax = audio_stretch_max();
+-    for (;;) {
+-        const long long end = s_st_base + s_st_len;
+-        if (s_st_tail + ST_HS + ST_OV > end) break;      /* fixed lookahead */
+-        const long qe = q + s_st_outn;
+-        float r = 1.0f;
+-        if (allow && rmax > 1.0f && qe < lo && lo > mn) {
+-            float f = (float)(lo - qe) / (float)(lo - mn); if (f > 1.0f) f = 1.0f;
+-            r = 1.0f + (rmax - 1.0f) * f;
+-            if (r < 1.02f) r = 1.0f;
++    enum { N = CELL_AUDIO_BLOCK_SAMPLES };
++    static float history[6];
++    static double phase, speed = 1.0;
++    const double slowest = 1.0 / audio_stretch_max();
++    const long lead = q + s_st_outn;
++    double deficit = (allow && lo > mn && lead < lo) ?
++        (double)(lo - lead) / (double)(lo - mn) : 0.0;
++    if (deficit > 1.0) deficit = 1.0;
++    /* A shallow knee ignores ordinary device-period jitter. Move sooner when
++     * the reserve is falling, recover more slowly when production catches up. */
++    const double target = 1.0 - (1.0 - slowest)*deficit*deficit;
++    const double response = target < speed ? (lead <= mn ? 0.85 : 0.34) : 0.095;
++    double end = speed + (target-speed)*response;
++    if (end > 0.99998 && target == 1.0) end = 1.0;
++    float input[(N+3)*2], out[2*N];
++    memcpy(input,history,sizeof history);
++    memcpy(input+6,blk,2*N*sizeof(float));
++    memcpy(history,blk+2*(N-3),sizeof history);
++    int count=0, buffered=0;
++    if (speed==1.0 && end==1.0 && phase==0.0) {
++        st_emit(input+2,N); count=N;
++    } else {
++        while (phase < N) {
++            const int ix=(int)phase;
++            const float t=(float)(phase-ix);
++            for(int c=0;c<2;++c) {
++                const float *p=input+2*ix+c;
++                const float a=p[0],b=p[2],d=p[4],e=p[6];
++                const float h=(d-a)*0.5f, k=(e-b)*0.5f;
++                out[2*buffered+c]=b+t*(h+t*(3.f*(d-b)-2.f*h-k+t*(2.f*(b-d)+h+k)));
++            }
++            /* Return smoothly to integer alignment for bit-exact passthrough. */
++            if(speed==1.0 && end==1.0) {
++                const double frac=phase-ix;
++                phase=frac<0.002 ? ix+1.0 : phase+0.998;
++            } else phase+=speed+(end-speed)*(phase/N);
++            ++count;
++            if(++buffered==N) {st_emit(out,N);buffered=0;}
+         }
+-        long long Q = s_st_tail;                         /* r == 1: exact continuation */
+-        if (r > 1.0f) {
+-            const int Ha = (int)((float)ST_HS / r + 0.5f);
+-            const long long nom = s_st_tail - ST_HS + Ha;     /* previous segment start + analysis hop */
+-            const int gap = ST_HS - Ha;
+-            long long lo_q = nom - ST_SEEK; if (lo_q < s_st_base) lo_q = s_st_base;
+-            const long long hi_q = nom + (gap / 2 < ST_SEEK ? gap / 2 : ST_SEEK);
+-            if (hi_q >= lo_q) {
+-                const float* T = &s_st_in[(s_st_tail - s_st_base) * 2];
+-                double et = 0;
+-                for (int i = 0; i < ST_OV; i += 2) et += T[i * 2] * T[i * 2] + T[i * 2 + 1] * T[i * 2 + 1];
+-                float bestc = -2.0f; long long bestQ = hi_q;
+-                for (long long c = lo_q; c <= hi_q; c++) {
+-                    const float* S = &s_st_in[(c - s_st_base) * 2];
+-                    double xc = 0, es = 0;
+-                    for (int i = 0; i < ST_OV; i += 2) {
+-                        xc += T[i * 2] * S[i * 2] + T[i * 2 + 1] * S[i * 2 + 1];
+-                        es += S[i * 2] * S[i * 2] + S[i * 2 + 1] * S[i * 2 + 1];
+-                    }
+-                    const float nc = (es > 1e-12 && et > 1e-12) ? (float)(xc / sqrt(es * et)) : 0.0f;
+-                    if (nc > bestc) { bestc = nc; bestQ = c; }
+-                }
+-                Q = bestQ;
+-            }
+-        }
+-        if (Q == s_st_tail) {
+-            st_emit(&s_st_in[(Q - s_st_base) * 2], ST_HS);
+-        } else {
+-            const float* T = &s_st_in[(s_st_tail - s_st_base) * 2];
+-            const float* S = &s_st_in[(Q - s_st_base) * 2];
+-            for (int i = 0; i < ST_OV; i++) {
+-                const float w = 0.5f - 0.5f * (float)cos(3.14159265358979 * ((double)i + 0.5) / (double)ST_OV);
+-                s_st_tmp[i * 2 + 0] = T[i * 2 + 0] * (1.0f - w) + S[i * 2 + 0] * w;
+-                s_st_tmp[i * 2 + 1] = T[i * 2 + 1] * (1.0f - w) + S[i * 2 + 1] * w;
+-            }
+-            memcpy(&s_st_tmp[ST_OV * 2], &S[ST_OV * 2], (size_t)(ST_HS - ST_OV) * 2 * sizeof(float));
+-            st_emit(s_st_tmp, ST_HS);
+-            s_st_sx_steps++; s_st_added += (unsigned long long)(s_st_tail - Q);
+-        }
+-        s_st_steps++; s_st_rsum += r; if (r > s_st_rmax) s_st_rmax = r;
+-        q += ST_HS;
+-        s_st_tail = Q + ST_HS;
+-        {   /* the next search never reaches below Q (>= Q + ST_HS - gap - ST_SEEK >= Q) */
+-            const int drop = (int)(Q - s_st_base);
+-            if (drop > 0) {
+-                memmove(s_st_in, &s_st_in[drop * 2], (size_t)(s_st_len - drop) * 2 * sizeof(float));
+-                s_st_base = Q; s_st_len -= drop;
+-            }
+-        }
+-    }
++        if(buffered)st_emit(out,buffered);
++        phase-=N;
++    }
++    speed=end;
++    const float r=(float)count/N;
++    ++s_st_steps;
++    if(count>N){++s_st_sx_steps;s_st_added+=(unsigned)(count-N);}
++    s_st_rsum+=r;if(r>s_st_rmax)s_st_rmax=r;
+ }
+ 
+ static void audio_feed_device(int primed)
+ {
+-    static float s_silence[CELL_AUDIO_BLOCK_SAMPLES * 2];
++    static float gap[CELL_AUDIO_BLOCK_SAMPLES * 2], tail[2];
++    static int recovering;
+     for (;;) {
+         int room = audio_backend_room();
+         if (room < 0) { s_fifo_r = s_fifo_w; return; }       /* no device: discard */
+         if (room < CELL_AUDIO_BLOCK_SAMPLES) return;
+         if (s_fifo_r != s_fifo_w) {
+-            audio_backend_submit(s_fifo[s_fifo_r % AUDIO_FIFO_BLOCKS], CELL_AUDIO_BLOCK_SAMPLES);
++            float* block = s_fifo[s_fifo_r % AUDIO_FIFO_BLOCKS];
++            if (recovering) {
++                for (int i=0;i<96;i++) {
++                    const float t=(float)i/95.0f, gain=t*t*(3.0f-2.0f*t);
++                    block[2*i]*=gain; block[2*i+1]*=gain;
++                }
++                recovering=0;
++            }
++            tail[0]=block[2*CELL_AUDIO_BLOCK_SAMPLES-2]; tail[1]=block[2*CELL_AUDIO_BLOCK_SAMPLES-1];
++            audio_backend_submit(block, CELL_AUDIO_BLOCK_SAMPLES);
+             s_fifo_r++;
+             continue;
+         }
+         /* FIFO empty: only pad when the device itself is about to run dry. */
+         int q = audio_backend_queued();
+         if (primed && q >= 0 && q < CELL_AUDIO_BLOCK_SAMPLES) {
+-            audio_backend_submit(s_silence, CELL_AUDIO_BLOCK_SAMPLES); s_n_pads++;
++            for (int i=0;i<96;i++) {
++                const float t=(float)i/95.0f, gain=1.0f-t*t*(3.0f-2.0f*t);
++                gap[2*i]=tail[0]*gain; gap[2*i+1]=tail[1]*gain;
++            }
++            tail[0]=tail[1]=0; recovering=1;
++            audio_backend_submit(gap, CELL_AUDIO_BLOCK_SAMPLES); s_n_pads++;
+         }
+         return;
+     }
+@@ -1499,8 +1482,8 @@
+     { const char* e = getenv("AUDIO_STRETCH_MIN_BLOCKS"); if (e) st_mn = atol(e); }
+     if (st_mn < 0) st_mn = 0;
+     if (st_lo <= st_mn) st_lo = st_mn + 1;
+-    fprintf(stderr, "[audio] v148 stretch %s: max %.2fx, starts below %ld blocks, full at %ld; ahead %ld blocks; +%d frames lookahead\n",
+-            audio_stretch_on() ? "ON" : "off", audio_stretch_max(), st_lo, st_mn, ahead_blocks, ST_HS + ST_OV);
++    fprintf(stderr, "[audio] v3 adaptive playback %s: max %.2fx, starts below %ld blocks, full at %ld; ahead %ld blocks; +%d frames lookahead\n",
++            audio_stretch_on() ? "ON" : "off", audio_stretch_max(), st_lo, st_mn, ahead_blocks, 2);
+     unsigned long long n_eager = 0;
+     const int strict = audio_strict_on();
+     fprintf(stderr, "[audio] v1038A strict %s: eager %s, sentinel stall %s, ack gate %s (slot ri+%u, <= %ld us); "
+@@ -1533,7 +1516,7 @@
+         if (strict && primed && !eager && audio_ack_wait_us() > 0) {
+             int q = audio_backend_queued();
+             long slack = (long)(s_fifo_w - s_fifo_r) * CELL_AUDIO_BLOCK_SAMPLES + (q > 0 ? q : 0);
+-            if (slack >= 2 * CELL_AUDIO_BLOCK_SAMPLES && audio_ports_unacked()) {
++            if (audio_ports_unacked()) {
+                 if (!late_t0) late_t0 = now;
+                 if (now - late_t0 < (uint64_t)audio_ack_wait_us() * 1000ull) {
+                     audio_feed_device(1);
+--- a/godfather-recomp/gf_footik.c
++++ b/godfather-recomp/gf_footik.c
+@@ -166,6 +166,9 @@
+         if (S.slot[leg ? TOR : TOL] >= 0 && !arm_slot(slot_pos(S.pal, S.slot[leg ? TOR : TOL]), P)) S.grp[S.slot[leg ? TOR : TOL]] = (uint8_t)(leg * 3 + G_FT);
+     }
+     S.grp[S.slot[PEL]] = G_BODY;
++    // Root / motion channels cannot be classified as feet by the variance learner.
++    for (int i=0; i<S.nslot; ++i)
++        if (len(slot_pos(S.pal,i)) < .05f || (S.nslot==74 && i<4)) S.grp[i]=G_BODY;
+     for (int s = 0; s < S.nslot; s++) { const int gg = S.grp[s]; cnt[gg]++;
+         if (gg) { char b[12]; snprintf(b, sizeof b, " %d", s); if (strlen(lst[gg]) + strlen(b) < sizeof lst[gg]) strcat(lst[gg], b); } }
+     FLOG("[footik] v1078F-3 player rig (learned, %d samples): %d slots -> body %d | L thigh %d shin %d foot %d | R thigh %d shin %d foot %d (kept on the body: %d above the hips, %d arm, %d not rigid)\n",
+@@ -240,6 +243,30 @@
+     if (!(fok(hp) && hp > 0.0f)) { wt = 0.0f; S.g_dead++; }
+     if (S.spd_s > s_vmax) S.g_fast++;
+     wt *= 1.0f - clampf((S.spd_s - s_vmax) / 1.5f, 0, 1);   /* v1108S: was 5..7 m/s; v1112K: 3.2..4.7 m/s -- off while running */
++    // No delayed depth or contact state may follow a car animation, an attack or a teleport.
++    extern volatile int g_gf_combat_btn;
++    extern volatile int gf_action_hold;
++    static double resume_at,last_rise;
++    static float floor_y;
++    if (S.nslot==74 && fabsf(T.y-floor_y)>.035f) {
++        if (fabsf(T.y-floor_y)<.36f && spd<10.f) last_rise=now;
++        floor_y=T.y;
++    }
++    // Near a door or car a depth sample may hit the panel, not a tread.
++    // Only allow the learned rig to adjust when the root is climbing or descending.
++    if(S.nslot==74) wt*=clampf((float)(.60-(now-last_rise))/.20f,0,1);
++    if (player_in_car(pl) || gf_cutscene_active() || g_gf_combat_btn || gf_action_hold || spd>30.0f)
++        resume_at=now+(player_in_car(pl) || gf_action_hold ? .8 : .42);
++    if (now < resume_at || wt==0.0f) {
++        if(now<resume_at) last_rise=0;
++        S.w=S.off_s[0]=S.off_s[1]=S.pel_s=0; S.sig_ea=0; S.feet_ok_prev=0;
++        for (int i=0;i<2;i++) {
++            S.lk_on[i]=S.raw_have[i]=S.raw_drawn[i]=0;
++            S.mem_t[i]=S.lk_dis_t[i]=0;
++        }
++        S.n_call++;
++        return;
++    }
+     float groot = T.y; v3 nroot;
+     v3 vel = vel0; if (len(vel) > 8.0f) vel = V(0, 0, 0);
+     /* v1108U: lead = the MEASURED probe latency (frames late x frame time), not a fixed 50 ms -- jogging at 5.5 m/s at 170 FPS
+@@ -356,7 +383,7 @@
+             if (probe_get(5, &ga) && ga - T.y > base && ga - T.y - base <= 0.25f && ga - T.y <= s_max && ga - T.y > -s_down) {   /* <= one stair step up (m21: furniture) */
+                 const float k5 = 1.0f - plant[leg] / 0.6f; const float o5 = ga - T.y;
+                 off[leg] = have[leg] ? off[leg] + (o5 - off[leg]) * k5 : o5 * k5; have[leg] = 1; S.n_ahead++; } }
+-        if (S.n_act == 0 && leg == 1) FLOG("[footik] first frame: ankle heights above the root L %.3f R %.3f, pelvis %.3f | ground under the root %+.3f, under the feet %+.3f %+.3f (hit %d %d)\n",
++        if (S.n_call == 1 && leg == 1) FLOG("[footik] first frame: ankle heights above the root L %.3f R %.3f, pelvis %.3f | ground under the root %+.3f, under the feet %+.3f %+.3f (hit %d %d)\n",
+                                            dot(SP(ANL), upm), ah, dot(SP(PEL), upm), groot - T.y, off[0], off[1], have[0], have[1]);
+     }
+     S.feet_ok_prev = have[0] || have[1];   /* v1108T airborne gate */
+@@ -365,7 +392,10 @@
+     for (int leg = 0; leg < 2; leg++) S.off_s[leg] += (off[leg] - S.off_s[leg]) * k;
+     float pel = fminf(S.off_s[0], S.off_s[1]); pel = clampf(pel, -s_down, 0.10f);   /* v1094F: the hips drop at most one step */
+     S.pel_s += (pel - S.pel_s) * clampf(dt / 0.10f, 0, 1);
+-    const float w = S.w; const v3 dP = mul(upm, S.pel_s * w);
++    // Preserve the authored flat-floor pose. Depth quantization and shadow edges
++    // can produce small alternating offsets even when both shoes are planted.
++    if (fabsf(S.off_s[0])<.035f && fabsf(S.off_s[1])<.035f && fabsf(S.pel_s)<.035f) return;
++    const float w = fminf(wt,S.w); const v3 dP = mul(upm, S.pel_s * w);
+     /* legs */
+     m3 Rth[2], Rsh[2], Rft[2]; v3 hipN[2], kneN[2], ankN[2], hipO[2], kneO[2], ankO[2];
+     for (int leg = 0; leg < 2; leg++) {
+@@ -393,6 +423,7 @@
+     }
+     /* write every slot */
+     for (int s = 0; s < S.nslot; s++) {
++        if (s==0 || (S.nslot==74 && s<4)) continue;
+         const int g = S.grp[s]; v3 p = V(R[s][9], R[s][10], R[s][11]); const m3* Q = NULL;
+         if (g == G_BODY) p = add(p, dP);
+         else { const int leg = (g - 1) / 3, part = (g - 1) % 3 + 1;
+--- a/godfather-recomp/gf_prompts_table.h
++++ b/godfather-recomp/gf_prompts_table.h
+@@ -4,139 +4,139 @@
+ typedef struct { const char* orig; const char* pad; const char* kbm; unsigned short len; } GfPrompt;
+ static const GfPrompt g_gf_prompts[] = {
+     /* L */ { "Congratulations, you have unlocked a new Perk! [c=LIGHT_BLUE]Pistol Whip[c=RESET] allows you to strike enemies up-close with any gun.\\n\\nWith a gun drawn, [c=CUSTOM1]HOLD[c=RESET] [LSTop] to lock-on, then [c=CUSTOM1]MOVE[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]LEFT[c=RESET].",
+-      "Congratulations, you have unlocked a new Perk! [c=LIGHT_BLUE]Pistol Whip[c=RESET] allows you to strike enemies up-close with any gun.\\n\\nWith a gun drawn, [c=CUSTOM1]HOLD[c=RESET] [LSTop] to lock-on, then [c=CUSTOM1]FLICK[c=RESET] [b=Rstick] [c=CUSTOM1]LEFT[c=RESET].",
++      "Congratulations, you have unlocked a new Perk! [c=LIGHT_BLUE]Pistol Whip[c=RESET] allows you to strike enemies up-close with any gun.\\n\\nWith a gun drawn, [c=CUSTOM1]HOLD[c=RESET] [LSTop] to lock-on, then [c=CUSTOM1]TAP[c=RESET] D-pad [c=CUSTOM1]LEFT[c=RESET].",
+       "Congratulations, you have unlocked a new Perk! [c=LIGHT_BLUE]Pistol Whip[c=RESET] allows you to strike enemies up-close with any gun.\\n\\nWith a gun drawn, [c=CUSTOM1]HOLD[c=RESET] [LSTop] to lock-on, then [c=CUSTOM1]PRESS[c=RESET] [c=CUSTOM1]X+A[c=RESET].", 288 },
+     /* RECONNECT */ { "GAME PAUSED\\n\\nPlease reconnect SIXAXIS\xAC"" wireless controller and press START button to continue.",
+-      "GAME PAUSED\\n\\nPlease reconnect your controller and press START button to continue.",
++      "GAME PAUSED\\n\\nPlease reconnect your controller and press Menu to continue.",
+       "GAME PAUSED\\n\\nPlease reconnect your controller and press START button to continue.", 96 },
+     /* RECONNECT */ { "GAME PAUSED\\n\\nPlease reconnect SIXAXIS\xAC"" wireless controller and press START to continue.",
+-      "GAME PAUSED\\n\\nPlease reconnect your controller and press START to continue.",
++      "GAME PAUSED\\n\\nPlease reconnect your controller and press Menu to continue.",
+       "GAME PAUSED\\n\\nPlease reconnect your controller and press START to continue.", 89 },
+     /* UPTOWARD */ { "Grab a standing enemy by [c=CUSTOM1]HOLDING[c=RESET] [LSTop] and [RSTop], then [c=CUSTOM1]MOVE[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]UP TOWARDS[c=RESET] your body.",
+-      "Grab a standing enemy by [c=CUSTOM1]HOLDING[c=RESET] [LSTop] and [RSTop], then [c=CUSTOM1]PRESS[c=RESET] [RightStickDepress].",
++      "Grab a standing enemy by [c=CUSTOM1]HOLDING[c=RESET] [LSTop] and [RSTop], then [c=CUSTOM1]PRESS[c=RESET] RS.",
+       "Grab a standing enemy by [c=CUSTOM1]HOLDING[c=RESET] [LSTop] and [RSTop], then [c=CUSTOM1]PRESS[c=RESET] [c=CUSTOM1]X[c=RESET].", 178 },
+     /* TWIST */ { "Kill your enemies instantly with a [c=LIGHT_BLUE]Neck Snap[c=RESET]. First, equip a garrote, then use crouch to sneak up behind your victim. Garrote him by holding [LSTop] and [RSTop], and [c=CUSTOM1]TWIST[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]CLOCKWISE[c=RESET] to snap his neck.",
+-      "Kill your enemies instantly with a [c=LIGHT_BLUE]Neck Snap[c=RESET]. First, equip a garrote, then use crouch to sneak up behind your victim. Garrote him by holding [LSTop] and [RSTop], and [c=CUSTOM1]ROTATE[c=RESET] [RightStickClockwise] to snap his neck.",
++      "Kill your enemies instantly with a [c=LIGHT_BLUE]Neck Snap[c=RESET]. First, equip a garrote, then use crouch to sneak up behind your victim. Garrote him by holding [LSTop] and [RSTop], and [c=CUSTOM1]HOLD[c=RESET] RS + tap D-pad UP to snap his neck.",
+       "Kill your enemies instantly with a [c=LIGHT_BLUE]Neck Snap[c=RESET]. First, equip a garrote, then use crouch to sneak up behind your victim. Garrote him by holding [LSTop] and [RSTop], and [c=CUSTOM1]PRESS[c=RESET] [c=CUSTOM1]X+E[c=RESET] to snap his neck.", 295 },
+     /* RECONNECT */ { "Please reconnect the SIXAXIS\xAC"" wireless controller and press START button to continue.",
+-      "Please reconnect your controller and press START button to continue.",
++      "Please reconnect your controller and press Menu to continue.",
+       "Please reconnect your controller and press START button to continue.", 85 },
+     /* LR */ { "SWING: While grabbing, move the SIXAXIS\xAC"" wireless controller left or right.",
+-      "SWING: While grabbing, flick [b=Rstick] left or right.",
++      "SWING: While grabbing, tap D-pad left or right.",
+       "SWING: While grabbing, drag the mouse left or right.", 75 },
+     /* LR */ { "THROW: While grabbing someone, move the SIXAXIS\xAC"" wireless controller left or right, then release your grab.",
+-      "THROW: While grabbing someone, flick [b=Rstick] left or right, then release your grab.",
++      "THROW: While grabbing someone, tap D-pad left or right, then release your grab.",
+       "THROW: While grabbing someone, drag the mouse left or right, then release your grab.", 107 },
+     /* LR */ { "To throw someone, grab them, move the SIXAXIS\xAC"" wireless controller left or right, then release your grab.",
+-      "To throw someone, grab them, flick [b=Rstick] left or right, then release your grab.",
++      "To throw someone, grab them, tap D-pad left or right, then release your grab.",
+       "To throw someone, grab them, drag the mouse left or right, then release your grab.", 105 },
+     /* UP */ { "When an enemy is kneeling, [c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]MOVE[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]UP[c=RESET].",
+-      "When an enemy is kneeling, [c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]PRESS[c=RESET] [RightStickDepress].",
++      "When an enemy is kneeling, [c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]PRESS[c=RESET] RS.",
+       "When an enemy is kneeling, [c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]PRESS[c=RESET] [c=CUSTOM1]X[c=RESET].", 167 },
+     /* FWD */ { "While an enemy is leaned over a ledge or window, [c=CUSTOM1]MOVE[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]FORWARD[c=RESET].",
+-      "While an enemy is leaned over a ledge or window, [c=CUSTOM1]FLICK[c=RESET] [b=Rstick] [c=CUSTOM1]UP[c=RESET].",
++      "While an enemy is leaned over a ledge or window, [c=CUSTOM1]TAP[c=RESET] D-pad [c=CUSTOM1]UP[c=RESET].",
+       "While an enemy is leaned over a ledge or window, [c=CUSTOM1]PRESS[c=RESET] [c=CUSTOM1]SPACE[c=RESET].", 135 },
+     /* BACK */ { "While an enemy is leaned over a ledge or window, [c=CUSTOM1]MOVE[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]TOWARDS[c=RESET] your body.",
+-      "While an enemy is leaned over a ledge or window, [c=CUSTOM1]FLICK[c=RESET] [b=Rstick] [c=CUSTOM1]DOWN[c=RESET].",
++      "While an enemy is leaned over a ledge or window, [c=CUSTOM1]TAP[c=RESET] D-pad [c=CUSTOM1]DOWN[c=RESET].",
+       "While an enemy is leaned over a ledge or window, [c=CUSTOM1]PRESS[c=RESET] [c=CUSTOM1]X+S[c=RESET].", 145 },
+     /* FWD */ { "While grabbing, move the SIXAXIS\xAC"" wireless controller forward to smash someone into nearby walls.",
+-      "While grabbing, flick [b=Rstick] up to smash someone into nearby walls.",
++      "While grabbing, tap D-pad up to smash someone into nearby walls.",
+       "While grabbing, press SPACE to smash someone into nearby walls.", 97 },
+     /* LR */ { "While grabbing, move the SIXAXIS\xAC"" wireless controller left or right to slam an enemy into nearby low objects.",
+-      "While grabbing, flick [b=Rstick] left or right to slam an enemy into nearby low objects.",
++      "While grabbing, tap D-pad left or right to slam an enemy into nearby low objects.",
+       "While grabbing, drag the mouse left or right to slam an enemy into nearby low objects.", 109 },
+     /* TWIST */ { "While using the garrote, [c=CUSTOM1]TWIST[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]CLOCKWISE[c=RESET].",
+-      "While using the garrote, [c=CUSTOM1]ROTATE[c=RESET] [RightStickClockwise].",
++      "While using the garrote, [c=CUSTOM1]HOLD[c=RESET] RS + tap D-pad UP.",
+       "While using the garrote, [c=CUSTOM1]PRESS[c=RESET] [c=CUSTOM1]X+E[c=RESET].", 114 },
+     /* L */ { "With a weapon drawn, [c=CUSTOM1]HOLD[c=RESET] [LSTop] to lock-on, then [c=CUSTOM1]MOVE[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]LEFT[c=RESET].",
+-      "With a weapon drawn, [c=CUSTOM1]HOLD[c=RESET] [LSTop] to lock-on, then [c=CUSTOM1]FLICK[c=RESET] [b=Rstick] [c=CUSTOM1]LEFT[c=RESET].",
++      "With a weapon drawn, [c=CUSTOM1]HOLD[c=RESET] [LSTop] to lock-on, then [c=CUSTOM1]TAP[c=RESET] D-pad [c=CUSTOM1]LEFT[c=RESET].",
+       "With a weapon drawn, [c=CUSTOM1]HOLD[c=RESET] [LSTop] to lock-on, then [c=CUSTOM1]PRESS[c=RESET] [c=CUSTOM1]X+A[c=RESET].", 154 },
+     /* TILT */ { "With a weapon drawn, [c=CUSTOM1]HOLD[c=RESET] [LSTop] to lock-on, then [c=CUSTOM1]ROTATE[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]UP[c=RESET].",
+-      "With a weapon drawn, [c=CUSTOM1]HOLD[c=RESET] [LSTop] to lock-on, then [c=CUSTOM1]PRESS[c=RESET] [RightStickDepress].",
++      "With a weapon drawn, [c=CUSTOM1]HOLD[c=RESET] [LSTop] to lock-on, then [c=CUSTOM1]PRESS[c=RESET] RS.",
+       "With a weapon drawn, [c=CUSTOM1]HOLD[c=RESET] [LSTop] to lock-on, then [c=CUSTOM1]PRESS[c=RESET] [c=CUSTOM1]X+SPACE[c=RESET].", 154 },
+     /* FWDBACK */ { "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab someone, then [c=CUSTOM1]MOVE[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]FORWARD[c=RESET] and [c=CUSTOM1]BACK[c=RESET] to rough them up.",
+-      "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab someone, then [c=CUSTOM1]FLICK[c=RESET] [b=Rstick] [c=CUSTOM1]UP[c=RESET] and [c=CUSTOM1]DOWN[c=RESET] to rough them up.",
++      "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab someone, then [c=CUSTOM1]TAP[c=RESET] D-pad [c=CUSTOM1]UP[c=RESET] and [c=CUSTOM1]DOWN[c=RESET] to rough them up.",
+       "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab someone, then [c=CUSTOM1]PRESS[c=RESET] [c=CUSTOM1]SPACE[c=RESET] and [c=CUSTOM1]X+S[c=RESET] to rough them up.", 199 },
+     /* FWD */ { "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, [c=CUSTOM1]MOVE[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]FORWARD[c=RESET], then [c=CUSTOM1]RELEASE[c=RESET] your grab.",
+-      "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, [c=CUSTOM1]FLICK[c=RESET] [b=Rstick] [c=CUSTOM1]UP[c=RESET], then [c=CUSTOM1]RELEASE[c=RESET] your grab.",
++      "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, [c=CUSTOM1]TAP[c=RESET] D-pad [c=CUSTOM1]UP[c=RESET], then [c=CUSTOM1]RELEASE[c=RESET] your grab.",
+       "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, [c=CUSTOM1]PRESS[c=RESET] [c=CUSTOM1]SPACE[c=RESET], then [c=CUSTOM1]RELEASE[c=RESET] your grab.", 184 },
+     /* LR */ { "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, [c=CUSTOM1]MOVE[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]LEFT[c=RESET] or [c=CUSTOM1]RIGHT[c=RESET], then [c=CUSTOM1]RELEASE[c=RESET] your grab.",
+-      "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, [c=CUSTOM1]FLICK[c=RESET] [b=Rstick] [c=CUSTOM1]LEFT[c=RESET] or [c=CUSTOM1]RIGHT[c=RESET], then [c=CUSTOM1]RELEASE[c=RESET] your grab.",
++      "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, [c=CUSTOM1]TAP[c=RESET] D-pad [c=CUSTOM1]LEFT[c=RESET] or [c=CUSTOM1]RIGHT[c=RESET], then [c=CUSTOM1]RELEASE[c=RESET] your grab.",
+       "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, [c=CUSTOM1]DRAG[c=RESET] the mouse left or right, then [c=CUSTOM1]RELEASE[c=RESET] your grab.", 210 },
+     /* L */ { "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, [c=CUSTOM1]MOVE[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]LEFT[c=RESET], then [c=CUSTOM1]RELEASE[c=RESET] your grab.",
+-      "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, [c=CUSTOM1]FLICK[c=RESET] [b=Rstick] [c=CUSTOM1]LEFT[c=RESET], then [c=CUSTOM1]RELEASE[c=RESET] your grab.",
++      "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, [c=CUSTOM1]TAP[c=RESET] D-pad [c=CUSTOM1]LEFT[c=RESET], then [c=CUSTOM1]RELEASE[c=RESET] your grab.",
+       "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, [c=CUSTOM1]DRAG[c=RESET] the mouse left, then [c=CUSTOM1]RELEASE[c=RESET] your grab.", 181 },
+     /* R */ { "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, [c=CUSTOM1]MOVE[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]RIGHT[c=RESET], then [c=CUSTOM1]RELEASE[c=RESET] your grab.",
+-      "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, [c=CUSTOM1]FLICK[c=RESET] [b=Rstick] [c=CUSTOM1]RIGHT[c=RESET], then [c=CUSTOM1]RELEASE[c=RESET] your grab.",
++      "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, [c=CUSTOM1]TAP[c=RESET] D-pad [c=CUSTOM1]RIGHT[c=RESET], then [c=CUSTOM1]RELEASE[c=RESET] your grab.",
+       "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, [c=CUSTOM1]DRAG[c=RESET] the mouse right, then [c=CUSTOM1]RELEASE[c=RESET] your grab.", 182 },
+     /* FWD */ { "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]MOVE[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]FORWARD[c=RESET] near a ledge or window.",
+-      "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]FLICK[c=RESET] [b=Rstick] [c=CUSTOM1]UP[c=RESET] near a ledge or window.",
++      "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]TAP[c=RESET] D-pad [c=CUSTOM1]UP[c=RESET] near a ledge or window.",
+       "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]PRESS[c=RESET] [c=CUSTOM1]SPACE[c=RESET] near a ledge or window.", 168 },
+     /* FWD */ { "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]MOVE[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]FORWARD[c=RESET] near a wall.",
+-      "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]FLICK[c=RESET] [b=Rstick] [c=CUSTOM1]UP[c=RESET] near a wall.",
++      "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]TAP[c=RESET] D-pad [c=CUSTOM1]UP[c=RESET] near a wall.",
+       "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]PRESS[c=RESET] [c=CUSTOM1]SPACE[c=RESET] near a wall.", 157 },
+     /* L */ { "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]MOVE[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]LEFT[c=RESET] near a low object.",
+-      "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]FLICK[c=RESET] [b=Rstick] [c=CUSTOM1]LEFT[c=RESET] near a low object.",
++      "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]TAP[c=RESET] D-pad [c=CUSTOM1]LEFT[c=RESET] near a low object.",
+       "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]PRESS[c=RESET] [c=CUSTOM1]X+A[c=RESET] near a low object.", 160 },
+     /* LR */ { "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]MOVE[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]LEFT[c=RESET] or [c=CUSTOM1]RIGHT[c=RESET] near a low object.",
+-      "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]FLICK[c=RESET] [b=Rstick] [c=CUSTOM1]LEFT[c=RESET] or [c=CUSTOM1]RIGHT[c=RESET] near a low object.",
++      "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]TAP[c=RESET] D-pad [c=CUSTOM1]LEFT[c=RESET] or [c=CUSTOM1]RIGHT[c=RESET] near a low object.",
+       "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]DRAG[c=RESET] the mouse left or right near a low object.", 189 },
+     /* LR */ { "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]MOVE[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]LEFT[c=RESET] or [c=CUSTOM1]RIGHT[c=RESET].",
+-      "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]FLICK[c=RESET] [b=Rstick] [c=CUSTOM1]LEFT[c=RESET] or [c=CUSTOM1]RIGHT[c=RESET].",
++      "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]TAP[c=RESET] D-pad [c=CUSTOM1]LEFT[c=RESET] or [c=CUSTOM1]RIGHT[c=RESET].",
+       "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]DRAG[c=RESET] the mouse left or right.", 171 },
+     /* L */ { "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]MOVE[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]LEFT[c=RESET].",
+-      "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]FLICK[c=RESET] [b=Rstick] [c=CUSTOM1]LEFT[c=RESET].",
++      "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]TAP[c=RESET] D-pad [c=CUSTOM1]LEFT[c=RESET].",
+       "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]PRESS[c=RESET] [c=CUSTOM1]X+A[c=RESET].", 142 },
+     /* R */ { "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]MOVE[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]RIGHT[c=RESET] near a low object.",
+-      "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]FLICK[c=RESET] [b=Rstick] [c=CUSTOM1]RIGHT[c=RESET] near a low object.",
++      "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]TAP[c=RESET] D-pad [c=CUSTOM1]RIGHT[c=RESET] near a low object.",
+       "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]PRESS[c=RESET] [c=CUSTOM1]X+D[c=RESET] near a low object.", 161 },
+     /* R */ { "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]MOVE[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]RIGHT[c=RESET].",
+-      "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]FLICK[c=RESET] [b=Rstick] [c=CUSTOM1]RIGHT[c=RESET].",
++      "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]TAP[c=RESET] D-pad [c=CUSTOM1]RIGHT[c=RESET].",
+       "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]PRESS[c=RESET] [c=CUSTOM1]X+D[c=RESET].", 143 },
+     /* KNEE_L */ { "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]PULL[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]DOWN, IN[c=RESET], and to the [c=CUSTOM1]LEFT[c=RESET].",
+-      "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]HOLD[c=RESET] [LeftStickDepress] + [c=CUSTOM1]FLICK[c=RESET] [b=Rstick] [c=CUSTOM1]LEFT[c=RESET].",
++      "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]HOLD[c=RESET] RS + [c=CUSTOM1]TAP[c=RESET] D-pad [c=CUSTOM1]LEFT[c=RESET].",
+       "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]PRESS[c=RESET] [c=CUSTOM1]X+CTRL+A[c=RESET].", 183 },
+     /* KNEE_R */ { "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]PULL[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]DOWN, IN[c=RESET], and to the [c=CUSTOM1]RIGHT[c=RESET].",
+-      "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]HOLD[c=RESET] [LeftStickDepress] + [c=CUSTOM1]FLICK[c=RESET] [b=Rstick] [c=CUSTOM1]RIGHT[c=RESET].",
++      "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]HOLD[c=RESET] RS + [c=CUSTOM1]TAP[c=RESET] D-pad [c=CUSTOM1]RIGHT[c=RESET].",
+       "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]PRESS[c=RESET] [c=CUSTOM1]X+CTRL+D[c=RESET].", 184 },
+     /* KNEE */ { "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]PULL[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]DOWN[c=RESET] and [c=CUSTOM1]IN[c=RESET] to your sides.",
+-      "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]PRESS[c=RESET] [LeftStickDepress].",
++      "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]PRESS[c=RESET] LS.",
+       "[c=CUSTOM1]HOLD[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]PRESS[c=RESET] [c=CUSTOM1]X+CTRL[c=RESET].", 183 },
+     /* DOWN */ { "[c=CUSTOM1]HOLD[c=RESET] [LSTop] to lock-on, then [c=CUSTOM1]MOVE[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]DOWN[c=RESET].",
+-      "[c=CUSTOM1]HOLD[c=RESET] [LSTop] to lock-on, then [c=CUSTOM1]PRESS[c=RESET] [LeftStickDepress].",
++      "[c=CUSTOM1]HOLD[c=RESET] [LSTop] to lock-on, then [c=CUSTOM1]PRESS[c=RESET] LS.",
+       "[c=CUSTOM1]HOLD[c=RESET] [LSTop] to lock-on, then [c=CUSTOM1]PRESS[c=RESET] [c=CUSTOM1]X+CTRL[c=RESET].", 133 },
+     /* KNEE */ { "[c=LIGHT_BLUE]KNEE ATTACKS:[c=RESET] While grabbing, [c=CUSTOM1]pull[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]down[c=RESET] and [c=CUSTOM1]in[c=RESET] to your sides.",
+-      "[c=LIGHT_BLUE]KNEE ATTACKS:[c=RESET] While grabbing, [c=CUSTOM1]press[c=RESET] [LeftStickDepress].",
++      "[c=LIGHT_BLUE]KNEE ATTACKS:[c=RESET] While grabbing, [c=CUSTOM1]press[c=RESET] LS.",
+       "[c=LIGHT_BLUE]KNEE ATTACKS:[c=RESET] While grabbing, [c=CUSTOM1]press[c=RESET] [c=CUSTOM1]X+CTRL[c=RESET].", 177 },
+     /* UP */ { "[c=LIGHT_BLUE]LIFT:[c=RESET] [c=CUSTOM1]Hold[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]move[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]up[c=RESET].",
+-      "[c=LIGHT_BLUE]LIFT:[c=RESET] [c=CUSTOM1]Hold[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]press[c=RESET] [RightStickDepress].",
++      "[c=LIGHT_BLUE]LIFT:[c=RESET] [c=CUSTOM1]Hold[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]press[c=RESET] RS.",
+       "[c=LIGHT_BLUE]LIFT:[c=RESET] [c=CUSTOM1]Hold[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]press[c=RESET] [c=CUSTOM1]X[c=RESET].", 169 },
+     /* LR */ { "[c=LIGHT_BLUE]SWING:[c=RESET] While grabbing, [c=CUSTOM1]move[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]left[c=RESET] or [c=CUSTOM1]right[c=RESET].",
+-      "[c=LIGHT_BLUE]SWING:[c=RESET] While grabbing, [c=CUSTOM1]flick[c=RESET] [b=Rstick] [c=CUSTOM1]left[c=RESET] or [c=CUSTOM1]right[c=RESET].",
++      "[c=LIGHT_BLUE]SWING:[c=RESET] While grabbing, [c=CUSTOM1]tap[c=RESET] D-pad [c=CUSTOM1]left[c=RESET] or [c=CUSTOM1]right[c=RESET].",
+       "[c=LIGHT_BLUE]SWING:[c=RESET] While grabbing, [c=CUSTOM1]drag[c=RESET] the mouse left or right.", 158 },
+     /* LR */ { "[c=LIGHT_BLUE]SWING:[c=RESET] [c=CUSTOM1]Hold[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]move[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]left[c=RESET] or [c=CUSTOM1]right[c=RESET].",
+-      "[c=LIGHT_BLUE]SWING:[c=RESET] [c=CUSTOM1]Hold[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]flick[c=RESET] [b=Rstick] [c=CUSTOM1]left[c=RESET] or [c=CUSTOM1]right[c=RESET].",
++      "[c=LIGHT_BLUE]SWING:[c=RESET] [c=CUSTOM1]Hold[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]tap[c=RESET] D-pad [c=CUSTOM1]left[c=RESET] or [c=CUSTOM1]right[c=RESET].",
+       "[c=LIGHT_BLUE]SWING:[c=RESET] [c=CUSTOM1]Hold[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]press[c=RESET] [c=CUSTOM1][LSBottom][c=RESET] or [c=CUSTOM1][RDUp][c=RESET].", 201 },
+     /* LR */ { "[c=LIGHT_BLUE]TABLE SLAM:[c=RESET] While grabbing, [c=CUSTOM1]move[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]left[c=RESET] or [c=CUSTOM1]right[c=RESET] near a low object like a [c=LIGHT_BLUE]tombstone[c=RESET] or [c=LIGHT_BLUE]crypt[c=RESET].",
+-      "[c=LIGHT_BLUE]TABLE SLAM:[c=RESET] While grabbing, [c=CUSTOM1]flick[c=RESET] [b=Rstick] [c=CUSTOM1]left[c=RESET] or [c=CUSTOM1]right[c=RESET] near a low object like a [c=LIGHT_BLUE]tombstone[c=RESET] or [c=LIGHT_BLUE]crypt[c=RESET].",
++      "[c=LIGHT_BLUE]TABLE SLAM:[c=RESET] While grabbing, [c=CUSTOM1]tap[c=RESET] D-pad [c=CUSTOM1]left[c=RESET] or [c=CUSTOM1]right[c=RESET] near a low object like a [c=LIGHT_BLUE]tombstone[c=RESET] or [c=LIGHT_BLUE]crypt[c=RESET].",
+       "[c=LIGHT_BLUE]TABLE SLAM:[c=RESET] While grabbing, [c=CUSTOM1]press[c=RESET] [c=CUSTOM1][LSBottom][c=RESET] or [c=CUSTOM1][RDUp][c=RESET] near a low object like a [c=LIGHT_BLUE]tombstone[c=RESET] or [c=LIGHT_BLUE]crypt[c=RESET].", 253 },
+     /* LR */ { "[c=LIGHT_BLUE]TABLE SLAM:[c=RESET] [c=CUSTOM1]Hold[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]move[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]left[c=RESET] or [c=CUSTOM1]right[c=RESET] near a low object like a [c=LIGHT_BLUE]tombstone[c=RESET] or [c=LIGHT_BLUE]crypt[c=RESET].",
+-      "[c=LIGHT_BLUE]TABLE SLAM:[c=RESET] [c=CUSTOM1]Hold[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]flick[c=RESET] [b=Rstick] [c=CUSTOM1]left[c=RESET] or [c=CUSTOM1]right[c=RESET] near a low object like a [c=LIGHT_BLUE]tombstone[c=RESET] or [c=LIGHT_BLUE]crypt[c=RESET].",
++      "[c=LIGHT_BLUE]TABLE SLAM:[c=RESET] [c=CUSTOM1]Hold[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]tap[c=RESET] D-pad [c=CUSTOM1]left[c=RESET] or [c=CUSTOM1]right[c=RESET] near a low object like a [c=LIGHT_BLUE]tombstone[c=RESET] or [c=LIGHT_BLUE]crypt[c=RESET].",
+       "[c=LIGHT_BLUE]TABLE SLAM:[c=RESET] [c=CUSTOM1]Hold[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]press[c=RESET] [c=CUSTOM1][LSBottom][c=RESET] or [c=CUSTOM1][RDUp][c=RESET] near a low object like a [c=LIGHT_BLUE]tombstone[c=RESET] or [c=LIGHT_BLUE]crypt[c=RESET].", 296 },
+     /* LR */ { "[c=LIGHT_BLUE]THROW:[c=RESET] While grabbing, [c=CUSTOM1]move[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]left[c=RESET] or [c=CUSTOM1]right[c=RESET], then [c=CUSTOM1]release[c=RESET] your grab.",
+-      "[c=LIGHT_BLUE]THROW:[c=RESET] While grabbing, [c=CUSTOM1]flick[c=RESET] [b=Rstick] [c=CUSTOM1]left[c=RESET] or [c=CUSTOM1]right[c=RESET], then [c=CUSTOM1]release[c=RESET] your grab.",
++      "[c=LIGHT_BLUE]THROW:[c=RESET] While grabbing, [c=CUSTOM1]tap[c=RESET] D-pad [c=CUSTOM1]left[c=RESET] or [c=CUSTOM1]right[c=RESET], then [c=CUSTOM1]release[c=RESET] your grab.",
+       "[c=LIGHT_BLUE]THROW:[c=RESET] [c=CUSTOM1]Hold[c=RESET] [LSTop]+[RSTop] to grab, [c=CUSTOM1]flick[c=RESET] the mouse left or right, then [c=CUSTOM1]release[c=RESET] both.", 202 },
+     /* LR */ { "[c=LIGHT_BLUE]THROW:[c=RESET] [c=CUSTOM1]Hold[c=RESET] [LSTop] and [RSTop] to grab, [c=CUSTOM1]move[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]left[c=RESET] or [c=CUSTOM1]right[c=RESET], then [c=CUSTOM1]release[c=RESET] your grab.",
+-      "[c=LIGHT_BLUE]THROW:[c=RESET] [c=CUSTOM1]Hold[c=RESET] [LSTop] and [RSTop] to grab, [c=CUSTOM1]flick[c=RESET] [b=Rstick] [c=CUSTOM1]left[c=RESET] or [c=CUSTOM1]right[c=RESET], then [c=CUSTOM1]release[c=RESET] your grab.",
++      "[c=LIGHT_BLUE]THROW:[c=RESET] [c=CUSTOM1]Hold[c=RESET] [LSTop] and [RSTop] to grab, [c=CUSTOM1]tap[c=RESET] D-pad [c=CUSTOM1]left[c=RESET] or [c=CUSTOM1]right[c=RESET], then [c=CUSTOM1]release[c=RESET] your grab.",
+       "[c=LIGHT_BLUE]THROW:[c=RESET] [c=CUSTOM1]Hold[c=RESET] [LSTop]+[RSTop] to grab, [c=CUSTOM1]flick[c=RESET] the mouse left or right, then [c=CUSTOM1]release[c=RESET] both.", 240 },
+     /* FWD */ { "[c=LIGHT_BLUE]TOSS OVER:[c=RESET] While leaning, [c=CUSTOM1]push[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]forward[c=RESET].",
+-      "[c=LIGHT_BLUE]TOSS OVER:[c=RESET] While leaning, [c=CUSTOM1]flick[c=RESET] [b=Rstick] [c=CUSTOM1]up[c=RESET].",
++      "[c=LIGHT_BLUE]TOSS OVER:[c=RESET] While leaning, [c=CUSTOM1]tap[c=RESET] D-pad [c=CUSTOM1]up[c=RESET].",
+       "[c=LIGHT_BLUE]TOSS OVER:[c=RESET] While leaning, [c=CUSTOM1]press[c=RESET] [c=CUSTOM1]SPACE[c=RESET].", 135 },
+     /* FWD */ { "[c=LIGHT_BLUE]WALL SLAM:[c=RESET] While grabbing, [c=CUSTOM1]move[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]forward[c=RESET] near a wall.",
+-      "[c=LIGHT_BLUE]WALL SLAM:[c=RESET] While grabbing, [c=CUSTOM1]flick[c=RESET] [b=Rstick] [c=CUSTOM1]up[c=RESET] near a wall.",
++      "[c=LIGHT_BLUE]WALL SLAM:[c=RESET] While grabbing, [c=CUSTOM1]tap[c=RESET] D-pad [c=CUSTOM1]up[c=RESET] near a wall.",
+       "[c=LIGHT_BLUE]WALL SLAM:[c=RESET] While grabbing, [c=CUSTOM1]press[c=RESET] [c=CUSTOM1]SPACE[c=RESET] near a wall.", 148 },
+     /* FWD */ { "[c=LIGHT_BLUE]WALL SLAM:[c=RESET] [c=CUSTOM1]Hold[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]move[c=RESET] the SIXAXIS\xAC"" wireless controller [c=CUSTOM1]forward[c=RESET] near a wall.",
+-      "[c=LIGHT_BLUE]WALL SLAM:[c=RESET] [c=CUSTOM1]Hold[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]flick[c=RESET] [b=Rstick] [c=CUSTOM1]up[c=RESET] near a wall.",
++      "[c=LIGHT_BLUE]WALL SLAM:[c=RESET] [c=CUSTOM1]Hold[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]tap[c=RESET] D-pad [c=CUSTOM1]up[c=RESET] near a wall.",
+       "[c=LIGHT_BLUE]WALL SLAM:[c=RESET] [c=CUSTOM1]Hold[c=RESET] [LSTop] and [RSTop] to grab, then [c=CUSTOM1]press[c=RESET] [c=CUSTOM1]SPACE[c=RESET] near a wall.", 191 },
+     /* ---- v1042X melee / grab prompts (pad = original text) ---- */
+     /* MELEE */ { "During combat, move [b=Rstick] in different directions to throw special attacks and combos.",
+@@ -158,7 +158,7 @@
+       "THROW EXPLOSIVE: While locked-on, move [b=Rstick] back and then forward to throw a molotov or dynamite stick.",
+       "THROW EXPLOSIVE: While locked-on, hold [RSBottom], then release it to throw a molotov or dynamite.", 109 },
+     /* MELEE */ { "To strangle, grab someone, then press and hold [b=Lstick] and [b=Rstick] simultaneously.",
+-      "To strangle, grab someone, then press and hold [b=Lstick] and [b=Rstick] simultaneously.",
++      "To strangle, keep LB + RB held after grabbing, then click and hold LS + RS.",
+       "To strangle, grab someone, then hold [LeftStickDepress] and [RightStickDepress].", 88 },
+     /* MELEE */ { "When your enemy is on the ground, [c=CUSTOM1]HOLD[c=RESET] [LSTop] to lock-on, then move [b=Rstick] [c=CUSTOM1]UP-LEFT[c=RESET] or [c=CUSTOM1]UP-RIGHT[c=RESET].",
+       "When your enemy is on the ground, [c=CUSTOM1]HOLD[c=RESET] [LSTop] to lock-on, then move [b=Rstick] [c=CUSTOM1]UP-LEFT[c=RESET] or [c=CUSTOM1]UP-RIGHT[c=RESET].",
+--- a/godfather-recomp/main.cpp
++++ b/godfather-recomp/main.cpp
+@@ -910,7 +910,19 @@
+ }
+ int main(int argc, char** argv)
+ {
+-    gf_load_settings_ini();   /* v1115A: before any getenv */
++    gf_load_settings_ini();
++#ifdef _WIN32
++    // Local defaults. Explicit settings.ini values take precedence.
++    const char* const patch[][2] = {
++        {"GF_MIX_HI","2"}, {"GF_MIX_FAST2","1"},
++        {"AUDIO_DOWNMIX_GAIN","0.54"}, {"AUDIO_LIMITER_LA_MS","3"},
++        {"AUDIO_STRETCH_LO_BLOCKS","16"}, {"AUDIO_STRETCH_MIN_BLOCKS","6"},
++        {"AUDIO_STRETCH_MAX","2.6"}, {"AUDIO_PREPAD","18"}, {"AUDIO_ACK_WAIT_US","19000"}
++    };
++    for (const auto &kv : patch) if (!getenv(kv[0])) _putenv_s(kv[0],kv[1]);
++    fprintf(stderr,"[Local patch] Xbox controls + combat audio v3 + foot placement + city depth\n");
++#endif
++       /* v1115A: before any getenv */
+     /* v1121H switches default off: startup owns the single enable log and placement aliases. */
+     if (gf_wait_lean_enabled())
+         fprintf(stderr, "[v1121H] lean blocking waits ON (GF_WAIT_LEAN; final spin <= 150 us)%c", 10);
+--- a/ps3recomp/libs/video/rsx_d3d12_backend.c
++++ b/ps3recomp/libs/video/rsx_d3d12_backend.c
+@@ -4859,6 +4859,42 @@
+     dr->dbmin = st ? st->depth_bounds_min : 0.0f;   /* v35 */
+     dr->dbmax = st ? st->depth_bounds_max : 1.0f;
+ }
++/* NV4097_SET_POLYGON_OFFSET_FILL_ENABLE. Capture at record time. Slots are
++ * immutable once published. The five unused raster key bits travel with the
++ * draw and distinguish pipelines in the existing caches, including replays. */
++static struct {int units; float slope;} gf_bias[32];
++static unsigned gf_bias_id(const rsx_state* st) {
++    extern u32 g_rsx_poly_offset_en,g_rsx_poly_offset_scale,g_rsx_poly_offset_bias;
++    if (!(g_rsx_poly_offset_en & 4u)) return 0;
++    static int use=-1;
++    if (use<0) {const char* e=getenv("GF_POLYGON_OFFSET");use=!(e && *e=='0');}
++    if(!use) return 0;
++    float s,b;
++    memcpy(&s,&g_rsx_poly_offset_scale,4); memcpy(&b,&g_rsx_poly_offset_bias,4);
++    if (!(s>=-16.f && s<=16.f && b>=-65536.f && b<=65536.f)) return 0;
++    int d=(int)(b+(b<0.f?-.5f:.5f));
++    if (!d && !s) return 0;
++    /* The two GF 1024-square depth passes use positive offsets 2000 and
++     * 24000 at native resolution. Shrink with the physical texel footprint.
++     * Leave all colour/decal passes and unrelated depth surfaces untouched. */
++    if(st->color_target==0 && st->surface_zeta_offset &&
++       st->surface_clip_w==1024 && st->surface_clip_h==1024 &&
++       (d==2000 || d==24000)) {
++        static int correct=-1;
++        if(correct<0){
++            const char *e=getenv("GF_SHADOW_FIX"), *rp=getenv("SHADOW_RP");
++            correct=!(e && *e=='0') && !(rp && *rp=='0');
++        }
++        if(correct) d/=shres_k();
++    }
++    static unsigned count;
++    for(unsigned i=1;i<=count;++i)
++        if(gf_bias[i].units==d && gf_bias[i].slope==s) return i;
++    if(count>=31) return 0;
++    unsigned k=count+1;
++    gf_bias[k].units=d;gf_bias[k].slope=s;count=k;
++    return k;
++}
+ static u32 rsx_cull_key(const rsx_state* st)
+ {
+     if (!st) return 0;
+@@ -4879,7 +4915,7 @@
+     if (gd < 0) { const char* e = getenv("GUEST_DEPTH_STATE"); gd = (e && *e == '0') ? 0 : 1; }
+     if (gd && zs_on()) {
+         k |= 0x8000u;
+-        if (st->depth_test_enable) k |= 0x100u;
++        if (st->depth_test_enable) k |= 0x100u | (gf_bias_id(st)<<3);
+         if (st->depth_mask)        k |= 0x200u;
+         k |= (st->depth_func & 7u) << 10;
+         k |= rsx_stencil_idx(st) << 16;   /* v33 */
+@@ -5201,6 +5237,42 @@
+  * ... (C).xy / (C).w)  (TXP); C is a float4 whose .z is the reference depth. The
+  * texture is bound as the R24 view of the zeta surface; 2x2 PCF like the RSX's. */
+ static const char s_shadow_fn[] =
++    "#if RSX_SHRP\n"
++    "float4 gf_weights(float f, float wide) {\n"
++    "    float u = 1-f;\n"
++    "    float4 b = float4(u*u*u,4-6*f*f+3*f*f*f,4-6*u*u+3*u*u*u,f*f*f)/6;\n"
++    "    return lerp(b,float4(u,2-f,1+f,f)*0.25,wide);\n"
++    "}\n"
++    "float gf_quad(float4 depth, float z, float2 slope, float2 offset, float2 wx, float2 wy) {\n"
++    "    float4 plane = z + clamp(dot(slope,offset) + float4(slope.y,slope.x+slope.y,slope.x,0),-RSX_SHRPMAX,RSX_SHRPMAX);\n"
++    "    return dot((float4)(depth <= plane),wx.xyyx*wy.yyxx);\n"
++    "}\n"
++    "float4 gf_shadow(Texture2D t, SamplerState s, float4 c, int proj, int zf) {\n"
++    "    float3 p = proj ? c.xyz / max(1.e-8,c.w) : c.xyz;\n"
++    "    uint W,H; t.GetDimensions(W,H);\n"
++    "    float2 res = float2(W,H);\n"
++    "    float3 dx = ddx(p), dy = ddy(p);\n"
++    "    dx.xy *= res; dy.xy *= res;\n"
++    "    float det = dx.x*dy.y - dx.y*dy.x;\n"
++    "    float2 slope = float2(dx.z*dy.y-dx.y*dy.z,dx.x*dy.z-dy.x*dx.z);\n"
++    "    slope *= det/(det*det+max(1.e-18,1.e-6*dot(dx.xy,dx.xy)*dot(dy.xy,dy.xy)));\n"
++    "    if (!all(isfinite(slope))) slope = 0;\n"
++    "    float2 uv = p.xy;\n"
++    "    float2 border = min(uv,1-uv)*res;\n"
++    "    if ((proj && c.w <= 1.e-8) || !all(isfinite(p)) || any(border <= 0) || p.z <= 0 || p.z >= 1) return (float4)0;\n"
++    "    float2 f = frac(uv*res-0.5);\n"
++    "    float2 width = smoothstep(0.7,2.5,abs(dx.xy)+abs(dy.xy));\n"
++    "    float4 wx = gf_weights(f.x,width.x), wy = gf_weights(f.y,width.y);\n"
++    "    float z = p.z - RSX_SHBIAS * clamp(1024.0/res.x,0.25,1.0);\n"
++    "    float a = gf_quad(t.GatherRed(s,uv,int2(-1,-1)),z,slope,float2(-1,-1)-f,wx.xy,wy.xy);\n"
++    "    a += gf_quad(t.GatherRed(s,uv,int2(1,-1)),z,slope,float2(1,-1)-f,wx.zw,wy.xy);\n"
++    "    a += gf_quad(t.GatherRed(s,uv,int2(-1,1)),z,slope,float2(-1,1)-f,wx.xy,wy.zw);\n"
++    "    a += gf_quad(t.GatherRed(s,uv,int2(1,1)),z,slope,float2(1,1)-f,wx.zw,wy.zw);\n"
++    "    return (saturate(a)*smoothstep(0,2,min(border.x,border.y))).xxxx;\n"
++    "}\n"
++    "#else\n"
++    "#define gf_shadow rsx_shadow\n"
++    "#endif\n"
+     "float4 rsx_shadow(Texture2D t, SamplerState s, float4 c, int proj, int zf) {\n"
+     "    float3 p = proj ? c.xyz / c.w : c.xyz;\n"
+     "    uint W, H; t.GetDimensions(W, H);\n"
+@@ -5288,6 +5360,15 @@
+ static int fp_shadow_rewrite(char* hlsl, size_t cap, u32 shkey)
+ {
+     int patched = 0;
++    /* GF uses LEQUAL on maps 10 and 11. Work in physical texels at every
++     * shadow resolution. Limit each depth adjustment independently, and
++     * filter across texel boundaries in GatherRed order BL BR TR TL. */
++    static int gf_filter = -1;
++    if(gf_filter<0){
++        const char *e=getenv("GF_SHADOW_FIX");
++        gf_filter=!(e && *e=='0');
++        fprintf(stderr,"[Local patch] GF shadow filter %d (GF_SHADOW_FIX)%c",gf_filter,10);
++    }
+     int sh_units[4], sh_zfs[4];
+     const int sh_n = shadow_key_units(shkey, sh_units, sh_zfs);
+     for (int si = 0; si < sh_n; si++) {
+@@ -5318,7 +5399,8 @@
+                     proj = 1; tail = r + 4;
+                 } else { from = g1e; continue; }
+                 char head[64], trail[32], rbuf[1024];
+-                snprintf(head, sizeof head, ni ? "rsx_shadow(rsx_tex%d, rsx_samp[%d], " : "rsx_shadow(rsx_tex[%d], rsx_samp[%d], ", u, u);
++                const char *fn = gf_filter && (u==10 || u==11) && zf==3 ? "gf_shadow" : "rsx_shadow";
++                snprintf(head, sizeof head, ni ? "%s(rsx_tex%d, rsx_samp[%d], " : "%s(rsx_tex[%d], rsx_samp[%d], ", fn, u, u);
+                 snprintf(trail, sizeof trail, ", %d, %d)", proj, zf);
+                 const size_t hl = strlen(head), gl = (size_t)(g1e - a), tl = strlen(trail);
+                 const size_t newlen = hl + gl + tl, oldlen = (size_t)(tail - at), used = strlen(hlsl);
+@@ -5726,7 +5808,7 @@
+         if (!known && ns < 64) { seen[ns][0] = fp_addr; seen[ns][1] = cube_mask; ns++;
+             fprintf(stderr, "[CUBEKEY] fp=0x%X cube_mask=0x%X (distinct pairs=%d)%c",
+                     fp_addr, cube_mask, ns, 10); } } }
+-    static char hlsl[32768];
++    static char hlsl[65536];
+     /* The third parameter is SET_SHADER_CONTROL; the decompiler only reads its
+      * 32-bit-exports bit (0x40), which every draw record carries as exp32. Pass
+      * it (2026-10-03). The old RSX_FP_CTRL_AUTO guess ("wrote r0 -> export r0")
+@@ -6090,6 +6172,16 @@
+                  pd.RasterizerState.DepthBiasClamp = 0.0f;
+                  static int _n = 0; if (_n < 4) { _n++; fprintf(stderr, "[COARSEZ] PSO with depth bias %d slope %.1f (level %u)%c",
+                                                          s_cz_units[czl], s_cz_slope[czl], czl, 10); } } }
++    { const unsigned bi=(cull>>3)&31u;
++      if(bi) {
++        pd.RasterizerState.DepthBias=gf_bias[bi].units;
++        pd.RasterizerState.SlopeScaledDepthBias=gf_bias[bi].slope;
++        pd.RasterizerState.DepthBiasClamp=0.0f;
++        static unsigned seen;
++        if(!(seen&(1u<<bi))) {seen|=1u<<bi;
++           fprintf(stderr,"[RSX offset] D24 pipeline %u units %d slope %.7g\n",bi,gf_bias[bi].units,gf_bias[bi].slope);}
++      }
++    }
+     /* Blend per the guest's packed key (see rsx_blend_key): dbgfont text needs
+      * straight alpha; demosaic's effect passes blend OFF; DeferredShading's
+      * light accumulation is additive ONE,ONE. */
+@@ -6731,7 +6823,7 @@
+ static int s_kg_state = 0, s_kg_cfg = -1;
+ /* v197: a table -- the prompt-font atlas (kbm_icons.bin, v193) + the HUD button-prompt textures
+  * (kbm_prompts.bin: "IFKBMIC2", u32 n, n x {w, h, fmt, nb, csum, orig L0, KBM L0}; tools/make_kbm_prompts.py) */
+-typedef struct { u32 w, h, fmt, nb, csum; u8 *orig, *kbm, *pad, *kbmm; } KgEnt;   /* v1042K: pad = optional controller variant; v1107Z kbmm = KBM in menus (L1/R1 = Q/E) */
++typedef struct { u32 w, h, fmt, nb, csum; u8 *orig, *kbm, *pad, *kbmm, *armed; } KgEnt;   /* v1042K: pad = optional controller variant; v1107Z kbmm = KBM in menus (L1/R1 = Q/E) */
+ #define KG_MAX 32
+ static KgEnt s_kg[KG_MAX]; static int s_kg_n = 0;
+ #define KG_CSUM_KBM 0x4B424D31u
+@@ -6748,6 +6840,15 @@
+         free(e->orig); free(e->kbm); free(e->pad); return 0; }
+     e->kbmm = NULL;
+     if (with_menu) { e->kbmm = (u8*)malloc(e->nb); if (e->kbmm && fread(e->kbmm, 1, e->nb, f) != e->nb) { free(e->kbmm); e->kbmm = NULL; } }
++    e->armed=NULL;
++    if(with_menu && e->kbmm && e->w==512 && e->h==256) {
++        char sig[8]; long mark=ftell(f);
++        if(fread(sig,1,8,f)==8 && !memcmp(sig,"GFXBOX01",8)) {
++            e->armed=(u8*)malloc(e->nb);
++            if(e->armed && fread(e->armed,1,e->nb,f)!=e->nb) { free(e->armed); e->armed=NULL; }
++            if(e->armed) fprintf(stderr,"[Xbox] firearm glyphs loaded\n");
++        } else if(mark>=0) fseek(f,mark,SEEK_SET);
++    }
+     s_kg_n++; return 1;
+ }
+ static int kg_try(const char* path)
+@@ -6790,7 +6891,8 @@
+     const int c = g_ui_kbm_glyphs >= 0 ? g_ui_kbm_glyphs : s_kg_cfg;
+     extern volatile int g_gf_menu_glyphs;   /* v1107Z cellPad.c: KBM in a menu -> 2 = the menu variant (L1/R1 = Q/E) */
+     const int k = c == 2 || (c != 0 && g_input_kbm > 0);
+-    return k ? (g_gf_menu_glyphs ? 2 : 1) : 0;
++    extern volatile int gf_xbox_armed;
++    return k ? (g_gf_menu_glyphs ? 2 : 1) : (gf_xbox_armed ? 3 : 0);
+ }
+ /* v1042K GF_PAD_GLYPHS (default 1): entries with a controller variant (Godfather: SIXAXIS pictograms -> right stick /
+  * R3) use it whenever keyboard/mouse prompts are not wanted. */
+@@ -6802,6 +6904,7 @@
+ {
+     const int e = kg_hit(w, h, basef, cube, cs);
+     if (!e) return 0;
++    if(kbm==3) return s_kg[e-1].armed ? 0x58424f58u : (s_kg[e-1].pad ? KG_CSUM_PAD : 0);
+     if (kbm) return (kbm == 2 && s_kg[e - 1].kbmm) ? KG_CSUM_KBMM : KG_CSUM_KBM;
+     return (s_kg[e - 1].pad && kg_pad_on()) ? KG_CSUM_PAD : 0;
+ }
+@@ -7664,8 +7767,8 @@
+         const u32 _nb = dxt ? blkrow * blkrows : w * h * bpp;
+         const int _e = kg_hit(w, h, basef, cube, tex_csum_faces(vm_base + off, _nb, 0)) - 1;
+         if (_e >= 0 && (_kg_k || (s_kg[_e].pad && kg_pad_on())) && s_kg[_e].nb == _nb && memcmp(vm_base + off, s_kg[_e].orig, _nb) == 0) {
+-            _kg_src = _kg_k ? ((_kg_k == 2 && s_kg[_e].kbmm) ? s_kg[_e].kbmm : s_kg[_e].kbm) : s_kg[_e].pad;
+-            static int _n = 0; if (_n < 16) { _n++; fprintf(stderr, "[KBMGLYPH] prompt texture %d (%ux%u) -> %s (tex 0x%08X)%c", _e, w, h, _kg_k ? "keyboard/mouse" : "controller variant", off, 10); }
++            _kg_src = _kg_k==3 ? (s_kg[_e].armed ? s_kg[_e].armed : s_kg[_e].pad) : _kg_k ? ((_kg_k == 2 && s_kg[_e].kbmm) ? s_kg[_e].kbmm : s_kg[_e].kbm) : s_kg[_e].pad;
++            static int _n = 0; if (_n < 16) { _n++; fprintf(stderr, "[KBMGLYPH] prompt texture %d (%ux%u) -> %s (tex 0x%08X)%c", _e, w, h, _kg_k==3 ? "Xbox gun" : _kg_k ? "keyboard/mouse" : "controller variant", off, 10); }
+         }
+     }
+     /* v1043X TEX_REPLACE (user: new main-menu logo): replacement textures in the TEX_DUMP file format, named exactly like
+--- a/ps3recomp/libs/video/rsx_ui_overlay.c
++++ b/ps3recomp/libs/video/rsx_ui_overlay.c
+@@ -2250,9 +2250,9 @@
+     { extern volatile int g_input_kbm; const int pad = g_input_kbm == 0;
+       const int store_here = pg == 2 || (t->prompt && s_sp_prompt[0]);
+       float kx = lx;
+-      kx += ss_key(kx, hy, pad ? "X" : "ENTER", pg == 2 ? "Buy" : "Use");
+-      if (store_here && !(g_uiov_shop_solo && pg == 2)) kx += ss_key(kx, hy, pad ? "R1" : "TAB", pg == 2 ? "Pockets" : "Store");
+-      ss_key(kx, hy, pad ? "O" : "ESC", "Leave"); }
++      kx += ss_key(kx, hy, pad ? "A" : "ENTER", pg == 2 ? "Buy" : "Use");
++      if (store_here && !(g_uiov_shop_solo && pg == 2)) kx += ss_key(kx, hy, pad ? "RB" : "TAB", pg == 2 ? "Pockets" : "Store");
++      ss_key(kx, hy, pad ? "B" : "ESC", "Leave"); }
+     rgba(c0, 0.937f, 0.902f, 0.824f, 0.12f); rect(lx, sep, rx, sep + 1.0f, c0, c0, 0);
+     gf_sp(pg == 2 ? "YOUR CASH" : "CASH", lx, cy + 14.0f, 13.0f, 3.0f, MUT);
+     { char st[64]; if (t->status && t->status(pg, st, sizeof st)) { const char* d = strchr(st, '$'); const char* v = d ? d : st;
+@@ -2375,9 +2375,9 @@
+     /* prompts under the box */
+     { const int store_here = t->prompt && s_sp_prompt[0] && pg == 1 ? 1 : (pg == 2);
+       const char* pr[4]; int np = 0; extern volatile int g_input_kbm; const int pad = g_input_kbm == 0;   /* v1093M */
+-      pr[np++] = pad ? "D-Pad  Select" : "Up/Down  Select"; pr[np++] = pg == 2 ? (pad ? "Cross  Buy" : "Enter  Buy") : (pad ? "Cross  Use" : "Enter  Use");
+-      if (store_here) pr[np++] = pg == 2 ? (pad ? "R1  Inventory" : "Tab  Inventory") : (pad ? "R1  Store" : "Tab  Store");
+-      pr[np++] = pad ? "Circle  Back" : "Esc  Back";
++      pr[np++] = pad ? "D-Pad  Select" : "Up/Down  Select"; pr[np++] = pg == 2 ? (pad ? "A  Buy" : "Enter  Buy") : (pad ? "A  Use" : "Enter  Use");
++      if (store_here) pr[np++] = pg == 2 ? (pad ? "RB  Inventory" : "Tab  Inventory") : (pad ? "RB  Store" : "Tab  Store");
++      pr[np++] = pad ? "B  Back" : "Esc  Back";
+       for (int i = 0; i < np; i++) gf_sp_c(pr[i], cx + 190.0f * ((float)i - (np - 1) * 0.5f), y1 + 22.0f, 19.0f, 0.5f, GF_PROMPT); }
+ }
+ /* v1103A free-aim target HUD: name + health bar of the NPC under the crosshair (gf_ragdoll.c aimhud_tick publishes it), top right
+@@ -2759,8 +2759,9 @@
+         rect(gx - 8.0f, gy - 2.0f, gx + 8.0f, gy + 2.0f, mut, mut, 0); rect(gx - 2.0f, gy - 8.0f, gx + 2.0f, gy + 8.0f, mut, mut, 0);
+     }
+     const int kbm = g_input_kbm > 0;
+-    const char* h1 = kbm ? "MOUSE  SELECT" : "R  SELECT";
+-    const char* h2 = kbm ? "RELEASE Q  EQUIP" : "RELEASE L2  EQUIP";
++    const char* h1 = kbm ? "MOUSE  SELECT" : "RS  SELECT";
++    extern volatile int gf_xbox_armed;
++    const char* h2 = kbm ? "RELEASE Q  EQUIP" : (gf_xbox_armed ? "RELEASE LB  EQUIP" : "RELEASE LT  EQUIP");
+     const float w1 = gf_sp_w(h1, 14.0f, 2.5f), w2 = gf_sp_w(h2, 14.0f, 2.5f), hy = UIOV_VW_H - 52.0f;
+     gf_sp(h1, cx - (w1 + 40.0f + w2) * 0.5f, hy, 14.0f, 2.5f, mut);
+     gf_sp(h2, cx - (w1 + 40.0f + w2) * 0.5f + w1 + 40.0f, hy, 14.0f, 2.5f, mut);
+--- a/godfather-recomp/spu/gf_mix_plug_lift.py
++++ b/godfather-recomp/spu/gf_mix_plug_lift.py
+@@ -23,6 +23,35 @@
+ # (2102deaa..) entries reached only through a pointer (0x0FB00) and a PC-getter function (0x0FD58, `brsl $r126, .+4`),
+ # seen at 0x0FB00/0x0FD58 (city layout = ls_0D1C0) and 0x14D00/0x14F58 (fight layout, module 0x5200 higher).
+ SEEDS_BY_DUMP = {'ls_0D1C0.bin': [0x0FB00, 0x0FD58]}
++# v1129U: modules 4..8 (ids below; in ls_0F9D4.bin at 0x28B80 / 0x29500 / 0x2B100 / 0x2E680 / 0x2EC80) were lifted as their
++# 0x40-byte relocation stub only: the stub (+0x20) stores header+`ila $r3,X` into a pointer table and returns (`bi $r0`), so
++# reachability from +0x20 never saw the body. The body is entered through that pointer -- in the world at LS >= 0x15000,
++# where it ran in the interpreter (RR_21 [PROF] SPU 0x2001: ~26 % of the mixer thread's samples in
++# spu_interp_run_until_fast). Seeds = the stub's pointer target (+0x58; module 3a7e.. +0x290) and +0x58 (first code after
++# the stub). Emitted as EXTRA blobs (gate 2, served only with GF_MIX_HI bit 1); the original stub blobs get gate 1.
++SEEDS_REL_1129U = {bytes.fromhex('9b33436e59672e89'): [0x58], bytes.fromhex('3a7e1eee34f4e011'): [0x58, 0x290],
++                   bytes.fromhex('c72945674949bcbf'): [0x58], bytes.fromhex('b22533988a50772d'): [0x58],
++                   bytes.fromhex('9b8f934962a5de1d'): [0x58]}
++
++# Dynamic RWAC modules from the in-game city and police fight. These entry points
++# are indirect dispatches. Identify by 64-bit ID and offset since order changes.
++COMBAT = {
++    'ec58c1eba8aa5241':[0x220],
++    '7f149f7e6cee8202':[0x218],
++    'd46b5e957bcdb072':[0x1220,0x1518,0x18ac,0x1938],
++    '998c748817a3ff17':[0x58],
++    '439aedd5d215416c':[0x58,0x498,0xa18],
++    '0b8a7ae176347e5d':[0x58,0x4dc,0x128,0x5b8,0x684,0x8f0,0x6d8,0x878,0x82c,0x3f0,0x150],
++    '5f5e9c84a7adf9af':[0x58,0x2438,0x2504,0x2770,0x1cf0,0x1dd4,0x26f8,0x2270,0x1fd0,0x1b20,0x1470,0x9f0,0xb18,0xad4,0x1138],
++    'e4d0951e1561432c':[0x58,0x174],
++}
++for key,offs in {
++    '9b33436e59672e89':[0x1e4,0x158,0x2ac],
++    '3a7e1eee34f4e011':[0x7a0,0x183c,0x15cc,0xabc,0xf3c],
++    'c72945674949bcbf':[0x1ce8,0x2e64,0xcd4,0x4a8,0x3b0,0x5b8,0x304,0x68c],
++    'b22533988a50772d':[0x23c],
++    '9b8f934962a5de1d':[0x53c],
++}.items(): SEEDS_REL_1129U[bytes.fromhex(key)].extend(offs)
+ 
+ def find_modules(ls):
+     """All a122e6a2 job-module headers above the low-LS program (0x80 = the static live_01ee0 program, skipped)."""
+@@ -52,6 +81,24 @@
+     *dumps, outdir = sys.argv[1:]
+     mods = {}; rels = {}   # module id (8 bytes) -> (ls, header, next header, dump name); id -> set of entry offsets
+     for dp in dumps:
++        # Pass the local EBOOT.elf after the two installer LS files. Extract
++        # the additional relocatable audio modules by their complete IDs.
++        if os.path.basename(dp).lower()=='eboot.elf':
++            data = open(dp,'rb').read()
++            for key,offsets in COMBAT.items():
++                mid = bytes.fromhex(key)
++                sig = MAGIC + mid + MAGIC
++                if data.count(sig)!=1: continue
++                start = data.index(sig)
++                if start % 16: continue
++                stop = next((j for j in range(start+32,min(len(data)-16,start+0x4000),16)
++                             if data[j:j+4]==MAGIC and data[j+12:j+16]==MAGIC),None)
++                if not stop or max(offsets)+32>=stop-start: continue
++                org=0x20000
++                ls = bytes(org)+data[start:stop]+bytes(32)
++                rels[mid]={0x20,*offsets}
++                mods[mid]=(ls,org,org+stop-start,'EBOOT.elf')
++            continue
+         ls = open(dp, 'rb').read(); assert len(ls) >= 0x40000
+         hs = find_modules(ls)
+         for j, h in enumerate(hs):
+@@ -65,6 +112,15 @@
+         dend = min(nxt, reach_end(ls, h + 0x20, nxt, seeds))
+         mods[mid] = (ls, h, dend, seeds, dn)
+     REGIONS = [(mid.hex(), v) for mid, v in mods.items()]
++    GATE = [0] * len(REGIONS)   # v1129U: 0 = always, 1 = only with GF_MIX_HI bit 1 OFF, 2 = only with it ON
++    for mid, rel in SEEDS_REL_1129U.items():
++        if mid not in mods: continue
++        ls, h, _dend, seeds, dn = mods[mid]
++        hs = find_modules(ls); j = hs.index(h); nxt = hs[j + 1] if j + 1 < len(hs) else 0x40000
++        seeds2 = sorted(set(seeds) | {h + r for r in rel})
++        dend2 = min(nxt, reach_end(ls, h + 0x20, nxt, seeds2))
++        GATE[[n for n, _ in REGIONS].index(mid.hex())] = 1
++        REGIONS.append((mid.hex(), (ls, h, dend2, seeds2, dn))); GATE.append(2)
+     os.makedirs(outdir, exist_ok=True)
+     src = ['/* Auto-generated by spu/gf_mix_plug_lift.py (v1039A) -- content-verified lift of the RWAC mixer modules. Do not edit. */',
+            '#include "spu_recomp.h"', '#include "spu_helpers.h"', '#include <string.h>', '#include <stdio.h>', '']
+@@ -131,6 +187,8 @@
+         src.append('};')
+     src.append('static const uint8_t* const s_gfmix_img[] = { ' + ', '.join(f's_gfmix_img{k:02d}' for k, *_ in blobdata) + ' };')
+     src.append('static const uint32_t s_gfmix_org[] = { ' + ', '.join(f'0x{org:X}u' for k, org, _ in blobdata) + ' };')
++    src.append('static const uint8_t s_gfmix_gate[] = { ' + ', '.join(str(g) for g in GATE) + ' };   /* v1129U */')
++    src.append('#define GFMIX_N_HI_1129U %du' % sum(1 for e in entries if GATE[e[1]] == 2))
+     entries.sort()
+     pf = [0] * 2048
+     for h, k, s, flen, fn in entries:
+@@ -150,21 +208,60 @@
+ #include <windows.h>
+ #endif
+ /* [gfmix] every ~10 s: lifted mixer calls served vs resolver misses that fell through (any code). Per-thread counters. */
+-static volatile long s_ok, s_no; static volatile long long s_t0;
+-static SPU_PLUG_TLS unsigned t_ok, t_no;
++static volatile long s_ok, s_no, s_f2pos, s_f2neg, s_fast2_init, s_fast2_on;
++static volatile long long s_t0;
++static SPU_PLUG_TLS unsigned t_ok, t_no, t_f2pos, t_f2neg;
+ static void gfmix_flush(void)
+ {
+-    InterlockedExchangeAdd(&s_ok, (long)t_ok); InterlockedExchangeAdd(&s_no, (long)t_no); t_ok = t_no = 0;
++    InterlockedExchangeAdd(&s_ok, (long)t_ok); InterlockedExchangeAdd(&s_no, (long)t_no);
++    InterlockedExchangeAdd(&s_f2pos, (long)t_f2pos); InterlockedExchangeAdd(&s_f2neg, (long)t_f2neg);
++    t_ok = t_no = t_f2pos = t_f2neg = 0;
+     long long now = (long long)GetTickCount64();
+     if (!s_t0) s_t0 = now;
+     if (now - s_t0 >= 10000 && InterlockedExchange64((volatile long long*)&s_t0, now) != now) {
+         extern volatile long g_spu_plug_rejoins;
+         fprintf(stderr, "[gfmix] v1039A 10s: %ld lifted mixer calls served, %ld other resolver misses, %ld interpreter hand-backs\n",
+                 InterlockedExchange(&s_ok, 0), InterlockedExchange(&s_no, 0), InterlockedExchange(&g_spu_plug_rejoins, 0));
++        if (InterlockedCompareExchange(&s_fast2_on, 0, 0))
++            fprintf(stderr, "[gfmix] v1129S fast2 cache: %ld lifted hits, %ld safe negative hits\n",
++                    InterlockedExchange(&s_f2pos, 0), InterlockedExchange(&s_f2neg, 0));
+     }
+ }
+ static inline void gfmix_stat(int ok) { if (ok) t_ok++; else t_no++; if (((t_ok + t_no) & 4095u) == 0) gfmix_flush(); }
+ static uint32_t gfmix_fnv32(const uint8_t* p) { uint32_t h = 2166136261u; for (int i = 0; i < 32; i++) h = (h ^ p[i]) * 16777619u; return h; }
++#define GFMIX_FAST2_N 1024u
++typedef struct {
++    uint32_t pc, base;
++    uint16_t tab;
++    uint8_t kind, code[32];
++} gfmix_fast2_ent;
++static SPU_PLUG_TLS gfmix_fast2_ent t_gfmix_fast2[GFMIX_FAST2_N];
++static volatile long s_fast2_diag_init, s_fast2_diag_on, s_fast2_diag_n;
++static int gfmix_fast2_on(void)
++{
++    if (s_fast2_init == 2) return s_fast2_on != 0;   /* v1129H: decided -> plain loads, no locked op per probe */
++    if (InterlockedCompareExchange(&s_fast2_init, 1, 0) == 0) {
++        const char* e = getenv("GF_MIX_FAST2");
++        const long on = (e && e[0] == '1' && e[1] == 0) ? 1 : 0;
++        InterlockedExchange(&s_fast2_on, on);
++        if (on) fprintf(stderr, "[v1129S] GF_MIX_FAST2 content-keyed resolver cache: ON\n");
++        InterlockedExchange(&s_fast2_init, 2);
++    } else {
++        while (InterlockedCompareExchange(&s_fast2_init, 2, 2) != 2) SwitchToThread();
++    }
++    return InterlockedCompareExchange(&s_fast2_on, 0, 0) != 0;
++}
++static int gfmix_fast2_diag(void)
++{
++    if (InterlockedCompareExchange(&s_fast2_diag_init, 1, 0) == 0) {
++        const char* e = getenv("GF_MIX_FAST2_DIAG");
++        InterlockedExchange(&s_fast2_diag_on, (e && e[0] == '1' && e[1] == 0) ? 1 : 0);
++        InterlockedExchange(&s_fast2_diag_init, 2);
++    } else {
++        while (InterlockedCompareExchange(&s_fast2_diag_init, 2, 2) != 2) SwitchToThread();
++    }
++    return InterlockedCompareExchange(&s_fast2_diag_on, 0, 0) != 0;
++}
+ /* Relocatable: served wherever the module is loaded, only when the module's 32-byte header (magic + id) at the
+  * implied base AND the function's full [start,end) instruction bytes match the capture; GF_MIX_LIFT=0 turns the
+  * whole table off (interpreter, the old behaviour). Direct lifted transfers are not rechecked because modules load whole. */
+@@ -184,21 +281,60 @@
+     }
+     return InterlockedCompareExchange(&s_on, 0, 0) != 0;
+ }
++/* v1129U GF_MIX_HI bit 1 (default 0): serve the extended module-body blobs (s_gfmix_gate 2) instead of the old stub-only
++ * blobs of the same modules (gate 1). Off = exactly the old table. Decided once; plain loads afterwards. */
++static volatile long s_hi_init, s_hi_on;
++static int gfmix_hi_on(void)
++{
++    if (s_hi_init == 2) return s_hi_on != 0;
++    if (InterlockedCompareExchange(&s_hi_init, 1, 0) == 0) {
++        const char* e = getenv("GF_MIX_HI");
++        const long on = (e && *e) ? ((strtol(e, 0, 0) >> 1) & 1) : 0;
++        InterlockedExchange(&s_hi_on, on);
++        if (on) fprintf(stderr, "[v1129U] GF_MIX_HI bit1: RWAC mixer module bodies 4..8 lifted (%u extra entries): ON\n",
++                        (unsigned)GFMIX_N_HI_1129U);
++        InterlockedExchange(&s_hi_init, 2);
++    } else {
++        while (InterlockedCompareExchange(&s_hi_init, 2, 2) != 2) SwitchToThread();
++    }
++    return InterlockedCompareExchange(&s_hi_on, 0, 0) != 0;
++}
+ spu_plug_fn spu_plug_lookup_probe(spu_context* ctx, uint32_t pc, int* stable_miss);
+ spu_plug_fn spu_plug_lookup_probe(spu_context* ctx, uint32_t pc, int* stable_miss)
+ {
+     if (stable_miss) *stable_miss = 0;
+-    if (!gfmix_on()) return 0;
++    /* v1129H: with GF_MIX_FAST2 on and GF_MIX_LIFT decided, read the decision with plain loads (gfmix_on() does a locked
++     * compare-exchange on a line shared by every SPU host thread on each call). Same result as gfmix_on(). */
++    if (!((s_fast2_init == 2 && s_fast2_on && s_on_init == 2) ? (s_on != 0) : gfmix_on())) return 0;
+     pc &= SPU_LS_MASK;
+     if (pc + 32 > SPU_LS_SIZE) return 0;
+     { uint32_t w; memcpy(&w, ctx->ls + pc, 4); const uint32_t b = (w * 0x9E3779B1u) >> 16;
+       if (!(s_gfmix_pf[b >> 5] & (1u << (b & 31)))) { if (stable_miss) *stable_miss = 1; gfmix_stat(0); return 0; } }
++    const int fast2 = gfmix_fast2_on();
++    const uint32_t ck = (pc >> 2) & (GFMIX_FAST2_N - 1u);
++    gfmix_fast2_ent* const ce = &t_gfmix_fast2[ck];
++    if (fast2 && ce->kind && ce->pc == pc && memcmp(ce->code, ctx->ls + pc, sizeof ce->code) == 0) {
++        if (ce->kind == 2) {
++            t_f2neg++; gfmix_stat(0); return 0;
++        }
++        const gfmix_entry* e = &s_gfmix_tab[ce->tab];
++        const uint32_t rel = e->off - s_gfmix_org[e->blob];
++        const uint8_t* img = s_gfmix_img[e->blob];
++        if (ce->base + 32 <= SPU_LS_SIZE && pc + e->len <= SPU_LS_SIZE &&
++            memcmp(ctx->ls + ce->base, img, 32) == 0 &&
++            memcmp(ctx->ls + pc, img + rel, e->len) == 0) {
++            g_spu_frag_delta = ce->base - s_gfmix_org[e->blob];
++            t_f2pos++; gfmix_stat(1); return e->fn;
++        }
++        ce->kind = 0;
++    }
+     const uint32_t h = gfmix_fnv32(ctx->ls + pc);
+     int lo = 0, hi = (int)(sizeof s_gfmix_tab / sizeof s_gfmix_tab[0]) - 1;
+     while (lo < hi) { int m = (lo + hi) >> 1; if (s_gfmix_tab[m].h < h) lo = m + 1; else hi = m; }
+     const gfmix_entry* hit = 0; uint32_t hit_base = 0;
+     for (int i = lo; i < (int)(sizeof s_gfmix_tab / sizeof s_gfmix_tab[0]) && s_gfmix_tab[i].h == h; i++) {
+         const gfmix_entry* e = &s_gfmix_tab[i];
++        { const uint8_t g = s_gfmix_gate[e->blob]; if (g && (g == 2) != gfmix_hi_on()) continue; }   /* v1129U */
+         const uint32_t rel = e->off - s_gfmix_org[e->blob];          /* function offset from its module header */
+         if (pc < rel) continue;
+         const uint32_t base = pc - rel;                                 /* runtime LS address of the module header */
+@@ -211,8 +347,24 @@
+     }
+     if (hit) {
+         g_spu_frag_delta = hit_base - s_gfmix_org[hit->blob];          /* lifted at the capture address */
++        if (fast2) {
++            ce->pc = pc; ce->base = hit_base; ce->tab = (uint16_t)(hit - s_gfmix_tab); ce->kind = 1;
++            memcpy(ce->code, ctx->ls + pc, sizeof ce->code);
++        }
+         gfmix_stat(1);
+         return hit->fn;
++    }
++    if (fast2 && s_gfmix_tab[lo].h != h) {
++        ce->pc = pc; ce->base = 0; ce->tab = 0; ce->kind = 2;
++        memcpy(ce->code, ctx->ls + pc, sizeof ce->code);
++    }
++    if (fast2 && gfmix_fast2_diag()) {
++        const long n = InterlockedIncrement(&s_fast2_diag_n);
++        if (n <= 64) {
++            uint32_t w[4]; memcpy(w, ctx->ls + pc, sizeof w);
++            fprintf(stderr, "[gfmix-fast2-miss] img=%d ovl=%d pc=0x%05X hash-candidate=%d words=%08X %08X %08X %08X\n",
++                    ctx->image_id, ctx->resident_ovl, pc, s_gfmix_tab[lo].h == h, w[0], w[1], w[2], w[3]);
++        }
+     }
+     gfmix_stat(0);
+     return 0;
+--- a/godfather-recomp/gf_coop_combat.c
++++ b/godfather-recomp/gf_coop_combat.c
+@@ -385,8 +385,10 @@
+ }
+ /* hook: entry of func_00140FE4(ent, msg) (character message handler). 1 = swallow the message. Any PPU thread. */
+ static volatile long st_apply_seen;
++static int gf_patrol_damage(uint32_t,uint32_t);
+ int gf_coop_combat_msg(uint32_t ent, uint32_t msg)
+ {
++    if(gf_patrol_damage(ent,msg)) return 1;
+     if (s_gt_on) grab_note(ent, msg);   /* v1065G test window */
+     if (s_hold_on == 1 && s_id_paired) __try { pair_note(ent, msg); } __except (EXCEPTION_EXECUTE_HANDLER) { }   /* v1065G grab detection */
+     if (s_applying) { st_apply_seen++; return 0; }
+@@ -866,8 +868,109 @@
+         s_gend_why[k] = ge->why; s_gend_id[k] = ge->netid; InterlockedIncrement(&st_gend_rx); }
+ }
+ 
++
++/* Single-player street patrols. Validate the lock and combat target together,
++ * since +1544 alone retains an old lock. Don't alter weak refs, damage, or
++ * scripted encounters. The normal shot path remains responsible for ammo. */
++extern void ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
++extern int gf_world_spawn_info(uint32_t,uint32_t*,uint32_t*,uint32_t*);
++extern int gf_cutscene_active(void);
++static gfn patrol_fire;
++static int patrol_debug;
++static volatile LONG patrol_log;
++static struct {uint32_t ent,instance; ULONGLONG until;} recent_aggressor[64];
++static SRWLOCK patrol_lock=SRWLOCK_INIT;
++static int patrol_street(uint32_t a,uint32_t *cls) {
++    uint32_t req=0;
++    if (!a || !gf_world_spawn_info(a,cls,NULL,&req)) return 0;
++    // The street requester also supplies unarmed crew. The local crew
++    // requester can supply the same class. Ignore mission-owned actors.
++    return req==0x1004B5E8u || (req==0x1004F270u && *cls==0xBDA2CAC1u);
++}
++extern int gf_patrol_crossing(uint32_t,uint32_t);
++static int patrol_recent(uint32_t b) {
++    uint32_t k=(b>>4)&63u,id=rd32(b+0x64);
++    AcquireSRWLockShared(&patrol_lock);
++    int active=recent_aggressor[k].ent==b && recent_aggressor[k].instance==id &&
++               GetTickCount64()<recent_aggressor[k].until;
++    ReleaseSRWLockShared(&patrol_lock);
++    return active;
++}
++static int gf_patrol_damage(uint32_t ent,uint32_t msg) {
++    if(!patrol_fire || !ea_ok(msg,8)) return 0;
++    __try {
++        if(rd32(msg)!=rd32(MSG_DAMAGE)) return 0;
++        uint32_t d=rd32(msg+4);
++        if(!acc(d,0x3C,0) || !(rdf(d+0x24)>0.0f)) return 0;
++        uint32_t a=weak(d+4),cls=0;
++        if(a==ent || !patrol_street(a,&cls)) return 0;
++        if(cls==0xA37F4AB4u) {
++            uint32_t cb=0;
++            if(rd32(d+0x28)!=2 || gf_coop_connected() || gf_cutscene_active() ||
++               ent==player() || !patrol_street(ent,&cb)) return 0;
++            if(cb!=0xBA1F9E7Bu && cb!=0x3E8BF7B3u && cb!=0x5DA5581Eu) return 0;
++            if((rd32(ent+0x5c4)&512) || patrol_recent(ent)) return 0;
++            if(patrol_debug){printf("[patrol] prevented stray police round on %08X\\n",ent);fflush(stdout);}
++            return 1;
++        }
++        uint32_t k=(a>>4)&63u,id=rd32(a+0x64);
++        AcquireSRWLockExclusive(&patrol_lock);
++        recent_aggressor[k].ent=a; recent_aggressor[k].instance=id;
++        recent_aggressor[k].until=GetTickCount64()+15000;
++        ReleaseSRWLockExclusive(&patrol_lock);
++    } __except(EXCEPTION_EXECUTE_HANDLER){}
++    return 0;
++}
++static int patrol_neutral(uint32_t weapon) {
++    uint32_t a=weak(weapon+0x134),ca=0,cb=0;
++    if(!a || rd32(a)!=0x100467C8u || !patrol_street(a,&ca) || ca!=0xA37F4AB4u ||
++       gf_coop_connected() || gf_cutscene_active()) return 0;
++    uint32_t b=weak(a+0x1544);
++    if(!b || b!=weak(a+0x1708) || b==a) return 0;
++    if(gf_patrol_crossing(a,b)) {
++        if(patrol_debug) {printf("[patrol] withheld for crossing pedestrian, target %08X\n",b);fflush(stdout);}
++        return 1;
++    }
++    if(b==player()) return 0;
++    if(!patrol_street(b,&cb)) return 0;
++    if(cb!=0xBA1F9E7Bu && cb!=0x3E8BF7B3u && cb!=0x5DA5581Eu && cb!=0xBDA2CAC1u) return 0;
++    if(rd32(b+0x5C4)&0x200u) return 0;
++    if(patrol_recent(b)) return 0;
++    if(InterlockedIncrement(&patrol_log)<=16) {
++        printf("[patrol] withheld shot by %08X at neutral street NPC %08X class %08X\n",a,b,cb);
++        fflush(stdout);
++    }
++    return 1;
++}
++static void patrol_fire_hook(ppu_context *c) {
++    int stop=0;
++    __try {
++        uint32_t w=(uint32_t)c->gpr[3];
++        if(ea_ok(w,0x200) && rd32(w+0x1EC)) stop=patrol_neutral(w);
++        if(patrol_debug && !stop) {
++            uint32_t a=weak(w+0x134);
++            if(a && rd32(a)==0x100467C8u) {
++                uint32_t b=weak(a+0x1544),cb=0,rb=0;
++                gf_world_spawn_info(b,&cb,NULL,&rb);
++                printf("[patrol] allowed %08X at %08X cls %08X req %08X drawn %d confirm %d player %d\n",a,b,cb,rb,b?!!(rd32(b+0x5C4)&512):0,b==weak(a+0x1708),b==player());fflush(stdout);
++            }
++        }
++    } __except(EXCEPTION_EXECUTE_HANDLER){stop=0;}
++    if(!stop) patrol_fire(c);
++}
++static void gf_patrol_init(void){
++    const char* option=getenv("GF_NEUTRAL");
++    if(option && *option=='0') return;
++    patrol_debug=getenv("GF_PATROL_TRACE")!=NULL;
++    patrol_fire=lookup(0xA4284);
++    if(patrol_fire) {ppu_register_function(0xA4284,patrol_fire_hook);printf("[patrol] neutral street protection active\n");fflush(stdout);}
++}
++
++
++
+ void gf_coop_combat_init(void)
+ {
++    gf_patrol_init();
+     const char* e = getenv("GF_COOP_COMBAT"); s_on = !(e && *e == '0');
+     if ((e = getenv("GF_COOP_COMBAT_TEST")) && *e == '1') s_test = 1;
+     if ((e = getenv("GF_COOP_COMBAT_ECHO_HURT")) && *e == '1') s_echo_hurt = 1;
+--- a/godfather-recomp/gf_coop_worldre.c
++++ b/godfather-recomp/gf_coop_worldre.c
+@@ -420,6 +420,35 @@
+     if (fabsf(m[9]) + fabsf(m[10]) + fabsf(m[11]) < 0.01f) return 0;   /* not placed yet */
+     return 1;
+ }
++
++/* A patrolman needs clearance for a walking bystander plus weapon spread.
++ * Coordinates here are world metres, y up. Check a short distance beyond
++ * the target as well. No calls into guest code or changes to NPC state. */
++static int patrol_intersects(const float* a,const float* b,const float* p) {
++    float x=b[0]-a[0],z=b[2]-a[2],len2=x*x+z*z;
++    if(!(len2>.09f && len2<10000.f)) return 0;
++    float px=p[0]-a[0],pz=p[2]-a[2],t=(px*x+pz*z)/len2;
++    if(t<=0.f || (t>1.f && (t-1.f)*(t-1.f)*len2>6.25f)) return 0;
++    float height=a[1]+1.42f+t*(b[1]-a[1]-.21f)-p[1];
++    if(height<-.08f || height>2.05f) return 0;
++    px-=x*t;pz-=z*t;
++    return px*px+pz*pz<.81f;
++}
++int gf_patrol_crossing(uint32_t shooter,uint32_t target) {
++    float a[12],b[12],p[12];
++    if(!read_world(shooter,a)||!read_world(target,b)) return 0;
++    for(int i=0;i<NR_MAX;++i) {
++        uint32_t e=s_nr[i].ent,h=s_nr[i].hash,v=0,u=0;
++        if(!e || e==target || e==shooter || s_nr[i].req_vt!=0x1004B5E8u) continue;
++        if(h!=0xBA1F9E7Bu && h!=0x3E8BF7B3u && h!=0x5DA5581Eu) continue;
++        if(!safe32(e,&v)||v!=s_nr[i].vt || !safe32(e+0x5c4,&u) || (u&512))continue;
++        if(!safe32(e+0x14c8,&u) || !u || u>=0x7f800000u)continue;
++        if(read_world(e,p) && patrol_intersects(a+9,b+9,p+9))return 1;
++    }
++    return 0;
++}
++
++
+ static void resolve_guids(void)   /* func_004530A8(attrib) -> GUID pointer (as gf_coop_puppet.c). NO lock held: guest code
+                                   * may delete / spawn entities, and those hooks take s_lock. */
+ {

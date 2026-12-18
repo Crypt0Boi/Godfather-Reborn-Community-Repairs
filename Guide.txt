@@ -1,0 +1,34 @@
+GODFATHER REBORN   /   COMMUNITY REPAIRS 4.0
+Public beta. Source profiles b232dcb and 6d4ccca.
+Unofficial cumulative Windows x64 patch for the European PS3 Don’s Edition, BLES00043 v1.01.
+
+INSTALLATION
+1. Finish Reborn Setup using your own European copy. Confirm the standard game boots. Close the game.
+2. Open this EXE as a regular Windows user. Browse to the folder containing Play The Godfather.cmd, godfather-recomp or build-install. You can also cancel the picker and paste a path, then press Enter.
+3. Click Install repairs. Allow several minutes for the local C++ build. If the installation is protected, Windows may ask for administrator approval for the final file replacement.
+4. Launch with the usual shortcut. Use the standard executable. The compatibility executable is unchanged.
+
+REQUIREMENTS AND RECOVERY
+Only use a trusted, working Reborn installation. This installer uses that installation’s private Python environment, generated SPU files, source tree, compiled objects, Ninja, Visual Studio LLVM toolchain and linked EU game dump. It checks the source files it modifies. A different Reborn revision, missing build tools, moved build cache or modified source can prevent installation. No download or second game installation is needed. Allow about 500 MB of working space plus the compiler’s temporary storage.
+
+This modifies build-install\GodfatherRecomp.exe and assets\gf_kbm_glyphs.bin. The rebuild replaces other executable modifications. Keep the adjacent .gfr4-original copies and godfather-recomp\CommunityRepairs-v4.sha256. Open this installer again, select the same folder and choose Restore originals before updating Reborn or changing those files. A later game update or rebuild may overwrite the patch. A mismatch stops automatic restoration. Keep backups if an interruption occurs. Saves, settings and original source files are left in place.
+
+INCLUDED REPAIRS
+• Combat audio mixer, buffering, peak limiting and recovery during heavy gunfire, chases and explosions. Brief pitch shifts may occur if the mixer falls behind.
+• Player foot placement and combat and vehicle pose transitions.
+• Distant surface depth offsets and both sunlight shadow maps. Adaptive filtering can soften edges and increase GPU load. The game still determines shadow draw distance.
+• Single-player police targeting and civilian protection against stray police shots. This does not remove other forms of damage or affect co-op.
+• Xbox controller artwork for armed and unarmed layouts, English prompts, trigger reassignment, motion replacements and simultaneous stick clicks. Some original videos and diagrams may still show PlayStation controls.
+
+XBOX QUICK GUIDE
+A confirms, B goes back, X takes cover and Y interacts or enters a vehicle. Menu pauses.
+Gun drawn — LT aims, RT fires, LB opens the weapon wheel and RB performs the former RT action. Without a gun, LT opens the weapon wheel. Choose with the right stick.
+Melee — Hold LB to lock on. Hold LB + RB to grab. Move the right stick for normal punches.
+Choke — Maintain the grab, then click and hold both stick buttons together. For the garrote, equip it and approach from behind first.
+Grip gestures — Keep the grab or lock held. D-pad up pushes, down pulls, left and right swing sideways. Alternate up and down to rough up. Tap a direction and release the grab to throw.
+Click and release LS to knee, or hold RS and tap D-pad down. Hold RS and tap left or right for an angled knee. Click and release RS to lift or tilt. Hold RS and tap up for the garrote twist. For a pistol whip, aim at close range and tap D-pad left.
+
+CREDITS
+Godfather Reborn by Whompay
+https://github.com/whompay/GodfatherReborn
+Unofficial fan contribution, independent of the original project and rights holders. Open Credits for the upstream notices and licenses. This patch contains code changes and Xbox prompt differences. The game, its executable, saves and disc files are not included.

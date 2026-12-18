@@ -1,0 +1,4 @@
+payload.pyz
+*.exe
+__pycache__/
+*.pyc
